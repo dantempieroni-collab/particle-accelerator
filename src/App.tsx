@@ -7,6 +7,14 @@ import { ControlPanel, type UIParams } from './hud/ControlPanel';
 import { InjectionPanel } from './hud/InjectionPanel';
 import { TelemetryPanel } from './hud/TelemetryPanel';
 import { TopBar } from './hud/TopBar';
+import { useIsMobile } from './hud/useIsMobile';
+
+type Tab = 'campo' | 'inyeccion' | 'telemetria';
+const TABS: { id: Tab; label: string }[] = [
+  { id: 'campo', label: 'Campo' },
+  { id: 'inyeccion', label: 'Inyectar' },
+  { id: 'telemetria', label: 'Datos' },
+];
 
 /** Estado que sobrevive a una recarga del visor (window.claude.hot, si existe). */
 interface HotState { params?: UIParams }
@@ -43,6 +51,9 @@ export default function App() {
   const [fps, setFps] = useState(60);
   const [resScale, setResScale] = useState(1);
   const [hudVisible, setHudVisible] = useState(true);
+  const [autoRotate, setAutoRotate] = useState(false);
+  const [tab, setTab] = useState<Tab | null>(null);
+  const isMobile = useIsMobile();
   const hotRef = useRef<HotState>({});
   hotRef.current = { params };
 
@@ -71,6 +82,10 @@ export default function App() {
     e.rainRate = rainRate;
     e.rainPreset = preset;
   }, [rainOn, rainRate, preset]);
+
+  useEffect(() => {
+    if (rendererRef.current) rendererRef.current.controls.autoRotate = autoRotate;
+  }, [autoRotate]);
 
   // ---- loop principal
   useEffect(() => {
@@ -174,8 +189,7 @@ export default function App() {
           onResetView();
           break;
         case 'o': {
-          const c = rendererRef.current?.controls;
-          if (c) c.autoRotate = !c.autoRotate;
+          setAutoRotate((v) => !v);
           break;
         }
         case 'h':
@@ -203,43 +217,79 @@ export default function App() {
 
   const engine = engineRef.current;
 
+  const controlPanel = (
+    <ControlPanel
+      params={params} setParams={setParams} snap={snap}
+      paused={paused} setPaused={setPaused}
+      timeScale={timeScale} setTimeScale={setTimeScale}
+      seedText={seedText} setSeedText={setSeedText}
+      onReset={onReset} onClear={onClear} onResetView={onResetView}
+      options={options} setOptions={setOptions}
+      autoRotate={autoRotate} setAutoRotate={setAutoRotate}
+    />
+  );
+  const injectionPanel = (
+    <InjectionPanel
+      preset={preset} setPreset={setPreset}
+      burstSize={burstSize} setBurstSize={setBurstSize}
+      rainOn={rainOn} setRainOn={setRainOn}
+      rainRate={rainRate} setRainRate={setRainRate}
+      onBurst={onBurst} onStress={onStress}
+      snap={snap} frequency={params.frequency}
+    />
+  );
+
   return (
-    <div className="app">
+    <div className={`app ${isMobile ? 'is-mobile' : ''}`}>
       <canvas ref={canvasRef} className="stage" />
       <canvas ref={overlayRef} className="overlay" />
       {hudVisible && (
         <div className="hud">
           <TopBar snap={snap} fps={fps} paused={paused} timeScale={timeScale} seed={engine.seed} resScale={resScale} />
-          <div className="side side-left">
-            <ControlPanel
-              params={params} setParams={setParams} snap={snap}
-              paused={paused} setPaused={setPaused}
-              timeScale={timeScale} setTimeScale={setTimeScale}
-              seedText={seedText} setSeedText={setSeedText}
-              onReset={onReset} onClear={onClear} onResetView={onResetView}
-              options={options} setOptions={setOptions}
-            />
-          </div>
-          <div className="side side-right">
-            <InjectionPanel
-              preset={preset} setPreset={setPreset}
-              burstSize={burstSize} setBurstSize={setBurstSize}
-              rainOn={rainOn} setRainOn={setRainOn}
-              rainRate={rainRate} setRainRate={setRainRate}
-              onBurst={onBurst} onStress={onStress}
-              snap={snap} frequency={params.frequency}
-            />
-          </div>
-          <div className="bottom-dock">
-            <TelemetryPanel snap={snap} />
-          </div>
+          {isMobile ? (
+            <div className="mobile-dock">
+              {tab && (
+                <div className="sheet">
+                  {tab === 'campo' && controlPanel}
+                  {tab === 'inyeccion' && injectionPanel}
+                  {tab === 'telemetria' && <TelemetryPanel snap={snap} />}
+                </div>
+              )}
+              <nav className="dock-bar">
+                {TABS.map((t) => (
+                  <button key={t.id} className={`dock-btn ${tab === t.id ? 'active' : ''}`}
+                    onClick={() => setTab(tab === t.id ? null : t.id)} aria-pressed={tab === t.id}>
+                    {t.label}
+                  </button>
+                ))}
+                <button className="dock-btn accent" onClick={onBurst} aria-label={`Disparar ráfaga de ${burstSize}`}>✦ {burstSize}</button>
+                <button className="dock-btn" onClick={() => setPaused((v) => !v)} aria-label={paused ? 'Reanudar' : 'Pausar'}>
+                  {paused ? '▶' : '❚❚'}
+                </button>
+              </nav>
+            </div>
+          ) : (
+            <>
+              <div className="side side-left">{controlPanel}</div>
+              <div className="side side-right">{injectionPanel}</div>
+              <div className="bottom-dock">
+                <TelemetryPanel snap={snap} />
+              </div>
+            </>
+          )}
         </div>
       )}
-      <div className="keys">
-        <span>[espacio] pausa</span><span>[B] ráfaga</span><span>[I] lluvia</span><span>[S] lento</span>
-        <span>[C] limpiar</span><span>[R] reset</span><span>[L] etiquetas</span><span>[H] HUD</span>
-        <span>[O] órbita</span><span>arrastrar: girar · clic der.: desplazar · rueda: zoom · doble clic: centrar</span>
-      </div>
+      <button className="hud-fab" onClick={() => setHudVisible((v) => !v)} aria-pressed={!hudVisible}
+        title="Mostrar/ocultar paneles (H)">
+        {hudVisible ? 'ocultar HUD' : 'mostrar HUD'}
+      </button>
+      {!isMobile && (
+        <div className="keys">
+          <span>[espacio] pausa</span><span>[B] ráfaga</span><span>[I] lluvia</span><span>[S] lento</span>
+          <span>[C] limpiar</span><span>[R] reset</span><span>[L] etiquetas</span><span>[H] HUD</span>
+          <span>[O] órbita</span><span>arrastrar: girar · clic der.: desplazar · rueda: zoom · doble clic: centrar</span>
+        </div>
+      )}
     </div>
   );
 }

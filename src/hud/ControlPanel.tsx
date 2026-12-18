@@ -27,6 +27,8 @@ interface Props {
   onResetView: () => void;
   options: RenderOptions;
   setOptions: (o: RenderOptions) => void;
+  autoRotate: boolean;
+  setAutoRotate: (v: boolean) => void;
 }
 
 export function ControlPanel(p: Props) {
@@ -99,6 +101,7 @@ export function ControlPanel(p: Props) {
           <Toggle label="bloom" checked={p.options.bloom} onChange={(v) => p.setOptions({ ...p.options, bloom: v })} />
           <Toggle label="guías" checked={p.options.guides} onChange={(v) => p.setOptions({ ...p.options, guides: v })} />
           <Toggle label="retícula" checked={p.options.grid} onChange={(v) => p.setOptions({ ...p.options, grid: v })} />
+          <Toggle label="órbita auto" checked={p.autoRotate} onChange={p.setAutoRotate} hint="La cámara gira sola (O)" />
           <Toggle label="res. dinámica" checked={p.options.dynamicRes} hint="Baja la resolución interna si el FPS cae de 40"
             onChange={(v) => p.setOptions({ ...p.options, dynamicRes: v })} />
         </div>

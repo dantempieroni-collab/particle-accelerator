@@ -446,7 +446,9 @@ export class Renderer {
   private resize() {
     const cssW = Math.max(1, this.canvas.clientWidth);
     const cssH = Math.max(1, this.canvas.clientHeight);
-    const pr = Math.min(window.devicePixelRatio || 1, 2) * (this.options.dynamicRes ? this.resolutionScale : 1);
+    // en táctiles se limita a 1.5× para cuidar GPU y batería
+    const maxPr = window.matchMedia('(pointer: coarse)').matches ? 1.5 : 2;
+    const pr = Math.min(window.devicePixelRatio || 1, maxPr) * (this.options.dynamicRes ? this.resolutionScale : 1);
     if (cssW === this.cssW && cssH === this.cssH && pr === this.pixelRatio) return;
     this.cssW = cssW;
     this.cssH = cssH;
@@ -463,14 +465,26 @@ export class Renderer {
 
   /** Vista inicial: tres cuartos, mirando al núcleo. */
   resetView() {
-    this.cam.position.set(0, 560, 760);
+    const k = Renderer.fit(this.cssW / this.cssH);
+    this.cam.position.set(0, 560 * k, 760 * k);
     this.controls.target.set(0, 0, 0);
     this.controls.update();
+  }
+
+  /** En pantallas verticales (móvil) la cámara se aleja para que el anillo quepa a lo ancho. */
+  private static fit(aspect: number) {
+    return Math.max(1, 0.8 / Math.max(aspect, 0.1));
   }
 
   private updateCamera() {
     const aspect = this.cssW / this.cssH;
     if (this.cam.aspect !== aspect) {
+      // al rotar el teléfono se reajusta la distancia conservando la dirección de la vista
+      const ratio = Renderer.fit(aspect) / Renderer.fit(this.cam.aspect);
+      if (ratio !== 1) {
+        const off = this.tmp.copy(this.cam.position).sub(this.controls.target).multiplyScalar(ratio);
+        this.cam.position.copy(this.controls.target).add(off);
+      }
       this.cam.aspect = aspect;
       this.cam.updateProjectionMatrix();
     }
