@@ -20,6 +20,7 @@ const toField = (p: UIParams): FieldParams => ({
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<Engine | null>(null);
   const rendererRef = useRef<Renderer | null>(null);
 
@@ -63,10 +64,10 @@ export default function App() {
   // ---- loop principal
   useEffect(() => {
     const canvas = canvasRef.current!;
-    const renderer = new Renderer(canvas);
+    const engine = engineRef.current!;
+    const renderer = new Renderer(canvas, overlayRef.current!, engine.capacity);
     renderer.options = options;
     rendererRef.current = renderer;
-    const engine = engineRef.current!;
 
     let raf = 0;
     let last = performance.now();
@@ -102,7 +103,10 @@ export default function App() {
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      renderer.dispose();
+    };
   }, []);
 
   // ---- acciones
@@ -227,6 +231,7 @@ export default function App() {
   return (
     <div className="app">
       <canvas ref={canvasRef} className="stage" />
+      <canvas ref={overlayRef} className="overlay" />
       {hudVisible && (
         <div className="hud">
           <TopBar snap={snap} fps={fps} paused={paused} timeScale={timeScale} seed={engine.seed} resScale={resScale} />

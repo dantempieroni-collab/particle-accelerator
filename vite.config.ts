@@ -10,5 +10,7 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: false,
+    // three.js ocupa ~700 kB minificado (≈200 kB gzip): es esperable.
+    chunkSizeWarningLimit: 1000,
   },
 });

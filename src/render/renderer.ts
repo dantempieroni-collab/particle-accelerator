@@ -1,18 +1,27 @@
 /**
- * Renderer Canvas 2D.
+ * Renderer WebGL con three.js.
  *
- * Capas por frame:
- *   1. fondo obsidiana + dial/retícula polar
- *   2. guías del acelerador (curva viva, paredes ±apertura, iso-líneas de campo,
- *      rayos radiales, gaps RF, línea de inyección)
- *   3. estelas: canvas persistente que se desvanece, con segmentos prev→actual
- *      agrupados por color (un único stroke por grupo)
- *   4. cabezas de partícula con sprites pre-renderizados (glow aditivo)
- *   5. núcleo luminoso
- *   6. bloom barato: downsample ×4 / ×8 y composición aditiva
- *   7. etiquetas flotantes (inject / focus / accel / impact / decay)
+ * Escena (cámara ortográfica, vista cenital):
+ *   · fondo: quad a pantalla completa con viñeta cálida
+ *   · retícula polar + dial de ticks
+ *   · guías del acelerador (curva viva, paredes ±apertura, iso-líneas de campo,
+ *     rayos radiales, gaps RF, cuadrupolos, línea de inyección); los buffers se
+ *     actualizan cada frame desde la LUT de la geometría
+ *   · estelas: historia de posiciones por objeto (ring buffer) → LineSegments
+ *     con alpha por vértice, en espacio de mundo (sobreviven a zoom/pan)
+ *   · cabezas: THREE.Points con shader propio (glow + forma por tipo); miles de
+ *     objetos en un solo draw call
+ *   · núcleo: quad con gradiente radial en shader + anillo de choque
+ *   · post-proceso: UnrealBloomPass
+ * Las etiquetas y los números del dial se dibujan en un canvas 2D superpuesto
+ * para que el texto quede nítido.
  */
+import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import type { Engine } from '../sim/engine';
+import { Geometry } from '../sim/geometry';
 import { PState } from '../sim/types';
 import { OBJECT_KINDS, type ShapeKind } from '../presets/objects';
 import { Camera } from './camera';
@@ -39,14 +48,18 @@ export const DEFAULT_RENDER_OPTIONS: RenderOptions = {
   labels: { inject: true, focus: true, accel: true, impact: true, decay: true },
 };
 
+// Trabajamos en espacio "tal cual" (sin conversión sRGB) para conservar la paleta.
+THREE.ColorManagement.enabled = false;
+
 const GOLD = '217,167,74';
 const CREAM = '239,227,196';
+const C_GOLD = new THREE.Color(217 / 255, 167 / 255, 74 / 255);
+const C_CREAM = new THREE.Color(239 / 255, 227 / 255, 196 / 255);
 
 // grupos visuales: tipos 0..6, luego estados especiales
 const G_FRAG = OBJECT_KINDS.length;
 const G_DEFL = G_FRAG + 1;
 const G_COLL = G_FRAG + 2;
-const GROUPS = G_COLL + 1;
 
 const GROUP_COLORS: [number, number, number][] = [
   ...OBJECT_KINDS.map((k) => k.color),
@@ -54,475 +67,677 @@ const GROUP_COLORS: [number, number, number][] = [
   [214, 92, 52], // deflectados (óxido)
   [255, 255, 255], // colisión (flash)
 ];
-const GROUP_SHAPES: ShapeKind[] = [...OBJECT_KINDS.map((k) => k.shape), 'dot', 'dot', 'dot'];
+const SHAPE_ID: Record<ShapeKind, number> = { dot: 0, square: 1, diamond: 2, ring: 3, cross: 4 };
+const GROUP_SHAPES: number[] = [...OBJECT_KINDS.map((k) => SHAPE_ID[k.shape]), 0, 0, 0];
 const GROUP_SIZE: number[] = [...OBJECT_KINDS.map((k) => k.size), 0.7, 0.9, 2.6];
 
-const SPRITE = 48;
-/** Por encima de este número de objetos, las cabezas se dibujan en lote. */
-export const LOD_THRESHOLD = 1500;
+/** Longitud de la historia de cada estela (frames de simulación). */
+const HIST = 10;
+const N = Geometry.N;
+const DIAL_TICKS = 180;
+const RAYS = 72;
+const MAX_DASHES = 96;
 
-function makeSprite(rgb: [number, number, number], shape: ShapeKind): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = c.height = SPRITE;
-  const ctx = c.getContext('2d')!;
-  const h = SPRITE / 2;
-  const [r, g, b] = rgb;
-  const grad = ctx.createRadialGradient(h, h, 0, h, h, h);
-  grad.addColorStop(0, `rgba(${r},${g},${b},0.55)`);
-  grad.addColorStop(0.18, `rgba(${r},${g},${b},0.22)`);
-  grad.addColorStop(0.5, `rgba(${r},${g},${b},0.05)`);
-  grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, SPRITE, SPRITE);
-
-  const core = `rgba(${Math.min(255, r + 40)},${Math.min(255, g + 40)},${Math.min(255, b + 40)},1)`;
-  ctx.fillStyle = core;
-  ctx.strokeStyle = core;
-  ctx.lineWidth = 1.6;
-  const s = 3.2;
-  ctx.beginPath();
-  switch (shape) {
-    case 'dot':
-      ctx.arc(h, h, s * 0.75, 0, Math.PI * 2);
-      ctx.fill();
-      break;
-    case 'square':
-      ctx.fillRect(h - s, h - s, s * 2, s * 2);
-      break;
-    case 'diamond':
-      ctx.moveTo(h, h - s * 1.3);
-      ctx.lineTo(h + s, h);
-      ctx.lineTo(h, h + s * 1.3);
-      ctx.lineTo(h - s, h);
-      ctx.closePath();
-      ctx.fill();
-      break;
-    case 'ring':
-      ctx.arc(h, h, s * 1.1, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(h, h, s * 0.4, 0, Math.PI * 2);
-      ctx.fill();
-      break;
-    case 'cross':
-      ctx.moveTo(h - s, h);
-      ctx.lineTo(h + s, h);
-      ctx.moveTo(h, h - s);
-      ctx.lineTo(h, h + s);
-      ctx.stroke();
-      break;
+// ------------------------------------------------------------------ shaders
+const HEAD_VERT = /* glsl */ `
+  attribute vec3 aColor;
+  attribute float aSize;
+  attribute float aShape;
+  attribute float aAlpha;
+  uniform float uScale;
+  uniform float uGain;
+  varying vec3 vColor;
+  varying float vShape;
+  varying float vAlpha;
+  void main() {
+    vColor = aColor;
+    vShape = aShape;
+    vAlpha = aAlpha * uGain;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = aSize * uScale;
   }
-  return c;
+`;
+
+const HEAD_FRAG = /* glsl */ `
+  varying vec3 vColor;
+  varying float vShape;
+  varying float vAlpha;
+  void main() {
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+    float d = length(p);
+    if (d > 1.0) discard;
+    float glow = exp(-d * d * 7.0) * 0.5 + exp(-d * d * 30.0) * 0.35;
+    float s = 0.22;
+    float core;
+    if (vShape < 0.5) {
+      core = 1.0 - smoothstep(s * 0.7, s * 0.7 + 0.06, d);
+    } else if (vShape < 1.5) {
+      core = step(max(abs(p.x), abs(p.y)), s);
+    } else if (vShape < 2.5) {
+      core = step(abs(p.x) / s + abs(p.y) / (s * 1.3), 1.0);
+    } else if (vShape < 3.5) {
+      core = (1.0 - smoothstep(0.03, 0.07, abs(d - s * 1.1))) + step(d, s * 0.4);
+    } else {
+      core = step(min(abs(p.x), abs(p.y)), 0.04) * step(max(abs(p.x), abs(p.y)), s);
+    }
+    vec3 c = vColor * glow + min(vColor + 0.16, vec3(1.0)) * core;
+    gl_FragColor = vec4(c * vAlpha, 1.0);
+  }
+`;
+
+const CORE_FRAG = /* glsl */ `
+  uniform float uFlash;
+  varying vec2 vUv;
+  void main() {
+    float d = length(vUv - 0.5) * 2.0; // 0 centro → 1 borde
+    vec3 c0 = vec3(1.0, 0.98, 0.925);
+    vec3 c1 = vec3(1.0, 0.886, 0.627) * 0.9;
+    vec3 c2 = vec3(0.94, 0.667, 0.275) * (0.26 + min(uFlash, 2.0) * 0.06);
+    vec3 c3 = vec3(0.627, 0.392, 0.118) * 0.06;
+    vec3 c;
+    if (d < 0.08) c = mix(c0, c1, d / 0.08);
+    else if (d < 0.25) c = mix(c1, c2, (d - 0.08) / 0.17);
+    else if (d < 0.6) c = mix(c2, c3, (d - 0.25) / 0.35);
+    else c = mix(c3, vec3(0.0), clamp((d - 0.6) / 0.4, 0.0, 1.0));
+    gl_FragColor = vec4(c, 1.0);
+  }
+`;
+
+const UV_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const BG_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+const BG_FRAG = /* glsl */ `
+  uniform vec2 uRes;
+  varying vec2 vUv;
+  void main() {
+    vec2 p = (vUv - 0.5) * uRes;
+    float d = length(p) / (max(uRes.x, uRes.y) * 0.7);
+    vec3 base = vec3(5.0, 5.0, 4.0) / 255.0;
+    vec3 warm = vec3(40.0, 30.0, 14.0) / 255.0;
+    gl_FragColor = vec4(base + warm * 0.35 * (1.0 - clamp(d, 0.0, 1.0)), 1.0);
+  }
+`;
+
+// ------------------------------------------------------------------ helpers
+function lineMat(color: THREE.Color, opacity: number) {
+  return new THREE.LineBasicMaterial({
+    color,
+    transparent: true,
+    opacity,
+    depthTest: false,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
 }
 
+function dynAttr(array: Float32Array, itemSize: number) {
+  const a = new THREE.BufferAttribute(array, itemSize);
+  a.setUsage(THREE.DynamicDrawUsage);
+  return a;
+}
+
+function makeLine(points: number, color: THREE.Color, opacity: number, order: number) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', dynAttr(new Float32Array(points * 3), 3));
+  const line = new THREE.Line(geo, lineMat(color, opacity));
+  line.frustumCulled = false;
+  line.renderOrder = order;
+  return line;
+}
+
+function makeSegments(maxSegments: number, color: THREE.Color, opacity: number, order: number, vertexAlpha = false) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', dynAttr(new Float32Array(maxSegments * 2 * 3), 3));
+  if (vertexAlpha) geo.setAttribute('color', dynAttr(new Float32Array(maxSegments * 2 * 4), 4));
+  const mat = lineMat(color, opacity);
+  if (vertexAlpha) mat.vertexColors = true;
+  const seg = new THREE.LineSegments(geo, mat);
+  seg.frustumCulled = false;
+  seg.renderOrder = order;
+  return seg;
+}
+
+function posArray(obj: THREE.Line | THREE.LineSegments | THREE.Points): Float32Array {
+  return (obj.geometry.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+}
+
+function touch(obj: THREE.Object3D & { geometry: THREE.BufferGeometry }, count: number, ...names: string[]) {
+  for (const n of names.length ? names : ['position']) {
+    const a = obj.geometry.getAttribute(n) as THREE.BufferAttribute;
+    a.clearUpdateRanges();
+    a.addUpdateRange(0, count * a.itemSize);
+    a.needsUpdate = true;
+  }
+  obj.geometry.setDrawRange(0, count);
+}
+
+// ------------------------------------------------------------------ renderer
 export class Renderer {
   readonly camera = new Camera();
   options: RenderOptions = structuredClone(DEFAULT_RENDER_OPTIONS);
-
-  private readonly ctx: CanvasRenderingContext2D;
-  private readonly trail = document.createElement('canvas');
-  private readonly tctx: CanvasRenderingContext2D;
-  private readonly b1 = document.createElement('canvas');
-  private readonly b2 = document.createElement('canvas');
-  private readonly sprites: HTMLCanvasElement[];
-  private readonly buckets: Int32Array[] = [];
-  private readonly bucketLen = new Int32Array(GROUPS);
-  private w = 1;
-  private h = 1;
-  private dpr = 1;
-  private t = 0;
-  private lastCamKey = '';
   /** Escala interna de resolución (0.5–1), controlada por la resolución dinámica. */
   resolutionScale = 1;
 
-  constructor(private readonly canvas: HTMLCanvasElement) {
-    this.ctx = canvas.getContext('2d', { alpha: false })!;
-    this.tctx = this.trail.getContext('2d')!;
-    this.sprites = GROUP_COLORS.map((c, i) => makeSprite(c, GROUP_SHAPES[i]));
-    for (let g = 0; g < GROUPS; g++) this.buckets.push(new Int32Array(16384));
+  private readonly gl: THREE.WebGLRenderer;
+  private readonly scene = new THREE.Scene();
+  private readonly cam = new THREE.OrthographicCamera(-1, 1, 1, -1, -10, 10);
+  private readonly composer: EffectComposer;
+  private readonly bloom: UnrealBloomPass;
+  private readonly octx: CanvasRenderingContext2D;
+
+  /** Grupo de mundo: y invertida para usar las mismas coordenadas que el motor. */
+  private readonly world = new THREE.Group();
+  private readonly gridGroup = new THREE.Group();
+  private readonly guideGroup = new THREE.Group();
+
+  private readonly bg: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  private readonly dial: THREE.LineSegments;
+  private readonly dialRing: THREE.Line;
+  private readonly path: THREE.Line;
+  private readonly wallIn: THREE.Line;
+  private readonly wallOut: THREE.Line;
+  private readonly iso: THREE.Line[] = [];
+  private readonly rays: THREE.LineSegments;
+  private readonly gaps: THREE.LineSegments;
+  private readonly quads: THREE.Points;
+  private readonly inject: THREE.LineSegments;
+  private readonly trails: THREE.LineSegments;
+  private readonly heads: THREE.Points;
+  private readonly headMat: THREE.ShaderMaterial;
+  private readonly core: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  private readonly shock: THREE.Line;
+
+  // historia de estelas
+  private readonly hx: Float32Array;
+  private readonly hy: Float32Array;
+  private readonly lastGen: Uint32Array;
+  private head = 0;
+  private lastSimTime = -1;
+  private resetHistory = true;
+
+  private cssW = 1;
+  private cssH = 1;
+  private pixelRatio = 1;
+  private t = 0;
+  private lastDialR = -1;
+
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    private readonly overlay: HTMLCanvasElement,
+    capacity: number,
+  ) {
+    this.gl = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.gl.outputColorSpace = THREE.LinearSRGBColorSpace;
+    this.gl.setClearColor(0x050504, 1);
+    this.octx = overlay.getContext('2d')!;
+
+    this.world.scale.y = -1;
+    this.scene.add(this.world);
+    this.world.add(this.gridGroup, this.guideGroup);
+
+    // fondo
+    this.bg = new THREE.Mesh(
+      new THREE.PlaneGeometry(2, 2),
+      new THREE.ShaderMaterial({
+        vertexShader: BG_VERT,
+        fragmentShader: BG_FRAG,
+        uniforms: { uRes: { value: new THREE.Vector2(1, 1) } },
+        depthTest: false,
+        depthWrite: false,
+      }),
+    );
+    this.bg.frustumCulled = false;
+    this.bg.renderOrder = -100;
+    this.scene.add(this.bg);
+
+    // retícula polar estática
+    const gridPts: number[] = [];
+    for (let r = 100; r <= 1000; r += 100) {
+      for (let k = 0; k < 128; k++) {
+        const a0 = (k / 128) * Math.PI * 2;
+        const a1 = ((k + 1) / 128) * Math.PI * 2;
+        gridPts.push(Math.cos(a0) * r, Math.sin(a0) * r, 0, Math.cos(a1) * r, Math.sin(a1) * r, 0);
+      }
+    }
+    gridPts.push(-1100, 0, 0, 1100, 0, 0, 0, -1100, 0, 0, 1100, 0);
+    const gridGeo = new THREE.BufferGeometry();
+    gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(gridPts, 3));
+    const grid = new THREE.LineSegments(gridGeo, lineMat(C_GOLD, 0.06));
+    grid.renderOrder = -50;
+    this.dial = makeSegments(DIAL_TICKS, C_GOLD, 0.22, -49);
+    this.dialRing = makeLine(129, C_GOLD, 0.1, -49);
+    this.gridGroup.add(grid, this.dial, this.dialRing);
+
+    // guías
+    this.rays = makeSegments(RAYS, new THREE.Color(1, 1, 1), 1, -40, true);
+    for (let k = 0; k < 4; k++) {
+      const l = makeLine(N + 1, C_GOLD, 0.08, -39);
+      this.iso.push(l);
+      this.guideGroup.add(l);
+    }
+    this.wallIn = makeLine(N + 1, C_GOLD, 0.28, -38);
+    this.wallOut = makeLine(N + 1, C_GOLD, 0.28, -38);
+    this.path = makeLine(N + 1, C_GOLD, 0.8, -37);
+    this.gaps = makeSegments(8, C_CREAM, 0.8, -36);
+    this.inject = makeSegments(MAX_DASHES, C_GOLD, 0.35, -36);
+    const qGeo = new THREE.BufferGeometry();
+    qGeo.setAttribute('position', dynAttr(new Float32Array(12 * 3), 3));
+    this.quads = new THREE.Points(
+      qGeo,
+      new THREE.PointsMaterial({ color: C_GOLD, size: 4, sizeAttenuation: false, transparent: true, opacity: 0.6, depthTest: false }),
+    );
+    this.quads.frustumCulled = false;
+    this.guideGroup.add(this.rays, this.wallIn, this.wallOut, this.path, this.gaps, this.inject, this.quads);
+
+    // estelas
+    this.hx = new Float32Array(HIST * capacity);
+    this.hy = new Float32Array(HIST * capacity);
+    this.lastGen = new Uint32Array(capacity);
+    this.trails = makeSegments(capacity * (HIST - 1), new THREE.Color(1, 1, 1), 1, 0, true);
+    this.world.add(this.trails);
+
+    // cabezas
+    const hGeo = new THREE.BufferGeometry();
+    hGeo.setAttribute('position', dynAttr(new Float32Array(capacity * 3), 3));
+    hGeo.setAttribute('aColor', dynAttr(new Float32Array(capacity * 3), 3));
+    hGeo.setAttribute('aSize', dynAttr(new Float32Array(capacity), 1));
+    hGeo.setAttribute('aShape', dynAttr(new Float32Array(capacity), 1));
+    hGeo.setAttribute('aAlpha', dynAttr(new Float32Array(capacity), 1));
+    this.headMat = new THREE.ShaderMaterial({
+      vertexShader: HEAD_VERT,
+      fragmentShader: HEAD_FRAG,
+      uniforms: { uScale: { value: 1 }, uGain: { value: 1 } },
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.heads = new THREE.Points(hGeo, this.headMat);
+    this.heads.frustumCulled = false;
+    this.heads.renderOrder = 10;
+    this.world.add(this.heads);
+
+    // núcleo
+    this.core = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.ShaderMaterial({
+        vertexShader: UV_VERT,
+        fragmentShader: CORE_FRAG,
+        uniforms: { uFlash: { value: 0 } },
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    );
+    this.core.renderOrder = 20;
+    const shockPts: number[] = [];
+    for (let k = 0; k <= 96; k++) {
+      const a = (k / 96) * Math.PI * 2;
+      shockPts.push(Math.cos(a), Math.sin(a), 0);
+    }
+    const shockGeo = new THREE.BufferGeometry();
+    shockGeo.setAttribute('position', new THREE.Float32BufferAttribute(shockPts, 3));
+    this.shock = new THREE.Line(shockGeo, lineMat(C_CREAM, 0));
+    this.shock.renderOrder = 21;
+    this.world.add(this.core, this.shock);
+
+    // post-proceso
+    this.composer = new EffectComposer(this.gl);
+    this.composer.addPass(new RenderPass(this.scene, this.cam));
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.7, 0.4, 0.55);
+    this.composer.addPass(this.bloom);
   }
 
-  resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2) * (this.options.dynamicRes ? this.resolutionScale : 1);
-    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
-    if (w === this.w && h === this.h && dpr === this.dpr) return;
-    this.w = w;
-    this.h = h;
-    this.dpr = dpr;
-    this.canvas.width = w;
-    this.canvas.height = h;
-    this.trail.width = w;
-    this.trail.height = h;
-    this.b1.width = Math.max(1, w >> 2);
-    this.b1.height = Math.max(1, h >> 2);
-    this.b2.width = Math.max(1, w >> 3);
-    this.b2.height = Math.max(1, h >> 3);
+  dispose() {
+    this.scene.traverse((o) => {
+      const m = o as THREE.Mesh;
+      m.geometry?.dispose();
+      const mat = m.material as THREE.Material | THREE.Material[] | undefined;
+      if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
+      else mat?.dispose();
+    });
+    this.bloom.dispose();
+    this.composer.dispose();
+    this.gl.dispose();
   }
 
   clearTrails() {
-    this.tctx.clearRect(0, 0, this.w, this.h);
+    this.resetHistory = true;
   }
 
-  /** Escala mundo → píxeles del canvas. */
-  private scale() {
-    return (Math.min(this.w, this.h) / 1150) * this.camera.zoom;
+  // ------------------------------------------------------------- viewport
+  private resize() {
+    const cssW = Math.max(1, this.canvas.clientWidth);
+    const cssH = Math.max(1, this.canvas.clientHeight);
+    const pr = Math.min(window.devicePixelRatio || 1, 2) * (this.options.dynamicRes ? this.resolutionScale : 1);
+    if (cssW === this.cssW && cssH === this.cssH && pr === this.pixelRatio) return;
+    this.cssW = cssW;
+    this.cssH = cssH;
+    this.pixelRatio = pr;
+    this.gl.setPixelRatio(pr);
+    this.gl.setSize(cssW, cssH, false);
+    this.composer.setPixelRatio(pr);
+    this.composer.setSize(cssW, cssH);
+    this.bg.material.uniforms.uRes.value.set(cssW, cssH);
+    const odpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.overlay.width = Math.floor(cssW * odpr);
+    this.overlay.height = Math.floor(cssH * odpr);
   }
 
-  private worldTransform(ctx: CanvasRenderingContext2D) {
-    const sc = this.scale();
-    ctx.setTransform(sc, 0, 0, sc, this.w / 2 + this.camera.panX * this.dpr, this.h / 2 + this.camera.panY * this.dpr);
+  /** Píxeles CSS por unidad de mundo. */
+  private cssScale() {
+    return (Math.min(this.cssW, this.cssH) / 1150) * this.camera.zoom;
   }
 
-  /** Mundo → píxeles CSS (para overlays externos). */
+  private updateCamera() {
+    const s = this.cssScale();
+    const hw = this.cssW / 2 / s;
+    const hh = this.cssH / 2 / s;
+    const cx = -this.camera.panX / s;
+    const cy = this.camera.panY / s;
+    const c = this.cam;
+    c.left = cx - hw;
+    c.right = cx + hw;
+    c.top = cy + hh;
+    c.bottom = cy - hh;
+    c.updateProjectionMatrix();
+  }
+
+  /** Mundo → píxeles CSS. */
   worldToScreen(wx: number, wy: number): [number, number] {
-    const sc = this.scale();
-    return [(this.w / 2 + wx * sc) / this.dpr + this.camera.panX, (this.h / 2 + wy * sc) / this.dpr + this.camera.panY];
+    const s = this.cssScale();
+    return [this.cssW / 2 + this.camera.panX + wx * s, this.cssH / 2 + this.camera.panY + wy * s];
   }
 
+  // ---------------------------------------------------------------- frame
   render(engine: Engine, realDt: number) {
     this.resize();
+    this.updateCamera();
     this.t += realDt;
-    const { ctx, w, h } = this;
     const o = this.options;
-    const sc = this.scale();
+    const s = this.cssScale();
 
-    const camKey = `${this.camera.zoom.toFixed(4)}|${this.camera.panX.toFixed(1)}|${this.camera.panY.toFixed(1)}|${w}x${h}`;
-    if (camKey !== this.lastCamKey) {
-      this.clearTrails();
-      this.lastCamKey = camKey;
-    }
+    this.gridGroup.visible = o.grid;
+    this.guideGroup.visible = o.guides;
+    if (o.grid) this.updateDial(engine);
+    if (o.guides) this.updateGuides(engine, s);
 
-    // 1. fondo
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = '#050504';
-    ctx.fillRect(0, 0, w, h);
-    const vg = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, Math.max(w, h) * 0.7);
-    vg.addColorStop(0, 'rgba(40,30,14,0.35)');
-    vg.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = vg;
-    ctx.fillRect(0, 0, w, h);
+    this.updateHistory(engine);
+    this.trails.visible = o.trails;
+    if (o.trails) this.updateTrails(engine);
+    this.updateHeads(engine);
+    this.updateCore(engine);
 
-    this.worldTransform(ctx);
-    if (o.grid) this.drawGrid(engine, sc);
-    if (o.guides) this.drawGuides(engine, sc);
-
-    // 3. estelas + 4. cabezas
-    this.bucketize(engine);
-    if (o.trails) this.drawTrails(engine, sc);
-    this.drawHeads(engine, sc);
-
-    // 5. núcleo
-    this.drawCore(engine, sc);
-
-    // 6. bloom
-    if (o.bloom) {
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      const c1 = this.b1.getContext('2d')!;
-      const c2 = this.b2.getContext('2d')!;
-      c1.globalCompositeOperation = 'copy';
-      c1.drawImage(this.canvas, 0, 0, this.b1.width, this.b1.height);
-      c2.globalCompositeOperation = 'copy';
-      c2.drawImage(this.b1, 0, 0, this.b2.width, this.b2.height);
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.imageSmoothingEnabled = true;
-      ctx.globalAlpha = 0.32;
-      ctx.drawImage(this.b1, 0, 0, w, h);
-      ctx.globalAlpha = 0.42;
-      ctx.drawImage(this.b2, 0, 0, w, h);
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
-    }
-
-    // 7. etiquetas
-    this.drawLabels(engine);
+    this.bloom.enabled = o.bloom;
+    this.bloom.strength = 0.7 * Math.min(1, Math.max(0.45, Math.sqrt(800 / Math.max(engine.alive, 1))));
+    this.composer.render(realDt);
+    this.drawOverlay(engine);
   }
 
-  // ---------------------------------------------------------------- capas
-  private drawGrid(engine: Engine, sc: number) {
-    const { ctx } = this;
+  private updateDial(engine: Engine) {
     const R = engine.geom.R;
-    const lw = 1 / sc;
-    ctx.lineWidth = lw;
-    ctx.strokeStyle = `rgba(${GOLD},0.06)`;
-    ctx.beginPath();
-    for (let r = 100; r <= 1000; r += 100) {
-      ctx.moveTo(r, 0);
-      ctx.arc(0, 0, r, 0, Math.PI * 2);
-    }
-    ctx.moveTo(-1100, 0);
-    ctx.lineTo(1100, 0);
-    ctx.moveTo(0, -1100);
-    ctx.lineTo(0, 1100);
-    ctx.stroke();
-
-    // dial con ticks alrededor
     const dialR = Math.max(R * 1.55, 260);
-    ctx.strokeStyle = `rgba(${GOLD},0.22)`;
-    ctx.beginPath();
-    for (let k = 0; k < 180; k++) {
-      const a = (k / 180) * Math.PI * 2;
+    if (Math.abs(dialR - this.lastDialR) < 0.25) return;
+    this.lastDialR = dialR;
+    const p = posArray(this.dial);
+    for (let k = 0; k < DIAL_TICKS; k++) {
+      const a = (k / DIAL_TICKS) * Math.PI * 2;
       const len = k % 15 === 0 ? 16 : k % 5 === 0 ? 9 : 4;
       const c = Math.cos(a);
-      const s = Math.sin(a);
-      ctx.moveTo(c * dialR, s * dialR);
-      ctx.lineTo(c * (dialR + len), s * (dialR + len));
+      const sn = Math.sin(a);
+      p.set([c * dialR, sn * dialR, 0, c * (dialR + len), sn * (dialR + len), 0], k * 6);
     }
-    ctx.stroke();
-    ctx.strokeStyle = `rgba(${GOLD},0.1)`;
-    ctx.beginPath();
-    ctx.arc(0, 0, dialR, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.fillStyle = `rgba(${GOLD},0.35)`;
-    ctx.font = `${10 / sc}px ui-monospace, monospace`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    for (let k = 0; k < 12; k++) {
-      const a = (k / 12) * Math.PI * 2;
-      ctx.fillText(String(k * 30).padStart(3, '0'), Math.cos(a) * (dialR + 30), Math.sin(a) * (dialR + 30));
+    touch(this.dial, DIAL_TICKS * 2);
+    const r = posArray(this.dialRing);
+    for (let k = 0; k <= 128; k++) {
+      const a = (k / 128) * Math.PI * 2;
+      r[k * 3] = Math.cos(a) * dialR;
+      r[k * 3 + 1] = Math.sin(a) * dialR;
     }
+    touch(this.dialRing, 129);
   }
 
-  private tracePath(engine: Engine, offset: number, scaleK = 1) {
+  private tracePath(engine: Engine, line: THREE.Line, offset: number, k = 1) {
     const g = engine.geom;
-    const { ctx } = this;
-    const N = g.x.length - 1;
-    ctx.beginPath();
+    const p = posArray(line);
     for (let i = 0; i <= N; i++) {
-      const x = (g.x[i] + g.nx[i] * offset) * scaleK;
-      const y = (g.y[i] + g.ny[i] * offset) * scaleK;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      p[i * 3] = (g.x[i] + g.nx[i] * offset) * k;
+      p[i * 3 + 1] = (g.y[i] + g.ny[i] * offset) * k;
     }
+    touch(line, N + 1);
   }
 
-  private drawGuides(engine: Engine, sc: number) {
-    const { ctx } = this;
+  private updateGuides(engine: Engine, s: number) {
     const g = engine.geom;
-    const lw = 1 / sc;
-    const N = g.x.length - 1;
 
-    // rayos radiales del centro hacia la guía (haz convergente)
-    const rayGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, g.R * 1.6);
-    rayGrad.addColorStop(0, `rgba(${CREAM},0.30)`);
-    rayGrad.addColorStop(0.35, `rgba(${GOLD},0.10)`);
-    rayGrad.addColorStop(1, `rgba(${GOLD},0)`);
-    ctx.strokeStyle = rayGrad;
-    ctx.lineWidth = lw;
-    ctx.beginPath();
-    const rays = 72;
-    for (let k = 0; k < rays; k++) {
-      const i = Math.floor((k / rays) * N);
+    // rayos radiales (gradiente por vértice: crema en el centro → oro transparente)
+    const rp = posArray(this.rays);
+    const rc = (this.rays.geometry.getAttribute('color') as THREE.BufferAttribute).array as Float32Array;
+    for (let k = 0; k < RAYS; k++) {
+      const i = Math.floor((k / RAYS) * N);
       const flick = 0.75 + 0.25 * Math.sin(this.t * 1.7 + k * 2.3);
-      ctx.moveTo(g.x[i] * 0.04, g.y[i] * 0.04);
-      ctx.lineTo(g.x[i] * flick, g.y[i] * flick);
+      rp.set([g.x[i] * 0.04, g.y[i] * 0.04, 0, g.x[i] * flick, g.y[i] * flick, 0], k * 6);
+      rc.set([C_CREAM.r, C_CREAM.g, C_CREAM.b, 0.3, C_GOLD.r, C_GOLD.g, C_GOLD.b, 0.0], k * 8);
     }
-    ctx.stroke();
+    touch(this.rays, RAYS * 2, 'position', 'color');
 
-    // iso-líneas de campo (copias escaladas de la guía)
-    ctx.strokeStyle = `rgba(${GOLD},0.08)`;
-    for (const k of [0.35, 0.6, 0.82, 1.22]) {
-      this.tracePath(engine, 0, k);
-      ctx.stroke();
-    }
+    [0.35, 0.6, 0.82, 1.22].forEach((k, j) => this.tracePath(engine, this.iso[j], 0, k));
+    this.tracePath(engine, this.wallIn, -g.aperture);
+    this.tracePath(engine, this.wallOut, g.aperture);
+    this.tracePath(engine, this.path, 0);
 
-    // paredes de la guía (±apertura)
-    ctx.strokeStyle = `rgba(${GOLD},0.28)`;
-    ctx.lineWidth = lw;
-    this.tracePath(engine, g.aperture);
-    ctx.stroke();
-    this.tracePath(engine, -g.aperture);
-    ctx.stroke();
-
-    // línea central brillante
-    ctx.strokeStyle = `rgba(${GOLD},0.75)`;
-    ctx.lineWidth = 1.3 * lw;
-    this.tracePath(engine, 0);
-    ctx.stroke();
-
-    // gaps RF: marcas perpendiculares que pulsan con la onda RF
+    // gaps RF pulsando con la onda
     const rf = 0.5 + 0.5 * Math.sin(engine.time * Math.PI * 2 * Math.min(g.f, 6) * 0.35 + g.phase);
-    ctx.strokeStyle = `rgba(${CREAM},${0.35 + 0.55 * rf * g.A})`;
-    ctx.lineWidth = 2 * lw;
-    ctx.beginPath();
-    for (const s of engine.gapPositions()) {
-      g.sample(s);
+    (this.gaps.material as THREE.LineBasicMaterial).opacity = 0.35 + 0.55 * rf * g.A;
+    const gp = posArray(this.gaps);
+    const gaps = engine.gapPositions();
+    gaps.forEach((sPos, k) => {
+      g.sample(sPos);
       const a = g.aperture * 1.6;
-      ctx.moveTo(g.sx - g.snx * a, g.sy - g.sny * a);
-      ctx.lineTo(g.sx + g.snx * a, g.sy + g.sny * a);
-    }
-    ctx.stroke();
+      gp.set([g.sx - g.snx * a, g.sy - g.sny * a, 0, g.sx + g.snx * a, g.sy + g.sny * a, 0], k * 6);
+    });
+    touch(this.gaps, gaps.length * 2);
 
-    // puntos de enfoque (cuadrupolos) cada 1/12
-    ctx.fillStyle = `rgba(${GOLD},0.6)`;
+    // cuadrupolos
+    const qp = posArray(this.quads);
     for (let k = 0; k < 12; k++) {
       g.sample(k / 12 + 1 / 24);
-      ctx.fillRect(g.sx - 2 * lw, g.sy - 2 * lw, 4 * lw, 4 * lw);
+      qp[k * 3] = g.sx;
+      qp[k * 3 + 1] = g.sy;
     }
+    touch(this.quads, 12);
 
-    // línea de inyección
+    // línea de inyección discontinua (guiones de 6 px en pantalla)
     g.sample(0);
-    ctx.setLineDash([6 * lw, 6 * lw]);
-    ctx.strokeStyle = `rgba(${GOLD},0.35)`;
-    ctx.lineWidth = lw;
-    ctx.beginPath();
-    ctx.moveTo(g.sx + g.snx * g.R * 1.05, g.sy + g.sny * g.R * 1.05);
-    ctx.lineTo(g.sx, g.sy);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }
-
-  private bucketize(engine: Engine) {
-    const len = this.bucketLen;
-    len.fill(0);
-    const { state, kind, age } = engine;
-    const b = this.buckets;
-    for (let i = 0; i < engine.capacity; i++) {
-      const st = state[i];
-      if (st === PState.DEAD) continue;
-      if (st === PState.INJECT && age[i] < 0) continue;
-      const grp = st === PState.FRAGMENT ? G_FRAG : st === PState.DEFLECTED ? G_DEFL : st === PState.COLLIDED ? G_COLL : kind[i];
-      b[grp][len[grp]++] = i;
+    const x0 = g.sx + g.snx * g.R * 1.05;
+    const y0 = g.sy + g.sny * g.R * 1.05;
+    const len = Math.hypot(g.sx - x0, g.sy - y0);
+    const dash = 6 / s;
+    const n = Math.min(MAX_DASHES, Math.floor(len / (dash * 2)));
+    const ip = posArray(this.inject);
+    for (let k = 0; k < n; k++) {
+      const a = (k * 2 * dash) / len;
+      const b = (k * 2 * dash + dash) / len;
+      ip.set([x0 + (g.sx - x0) * a, y0 + (g.sy - y0) * a, 0, x0 + (g.sx - x0) * b, y0 + (g.sy - y0) * b, 0], k * 6);
     }
+    touch(this.inject, n * 2);
   }
 
-  private drawTrails(engine: Engine, sc: number) {
-    const t = this.tctx;
-    const fade = Math.min(0.5, 0.08 + engine.alive / 60000);
-    t.setTransform(1, 0, 0, 1, 0, 0);
-    t.globalCompositeOperation = 'destination-out';
-    t.fillStyle = `rgba(0,0,0,${fade})`;
-    t.fillRect(0, 0, this.w, this.h);
-    t.globalCompositeOperation = 'lighter';
-    this.worldTransform(t);
-    t.lineCap = 'round';
-    const { x, y, px, py } = engine;
-    for (let g = 0; g < GROUPS; g++) {
-      const n = this.bucketLen[g];
-      if (!n) continue;
-      const [r, gg, bb] = GROUP_COLORS[g];
-      t.strokeStyle = `rgba(${r},${gg},${bb},${g === G_FRAG ? 0.55 : 0.42})`;
-      t.lineWidth = (g === G_COLL ? 2.4 : 1.25) / sc;
-      t.beginPath();
-      const bucket = this.buckets[g];
-      for (let k = 0; k < n; k++) {
-        const i = bucket[k];
-        const dx = x[i] - px[i];
-        const dy = y[i] - py[i];
-        if (dx * dx + dy * dy > 250000) continue; // saltos (wrap/reciclaje)
-        t.moveTo(px[i], py[i]);
-        t.lineTo(x[i] + 0.01, y[i]);
-      }
-      t.stroke();
-    }
-    const { ctx } = this;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.drawImage(this.trail, 0, 0);
-    ctx.globalCompositeOperation = 'source-over';
-    this.worldTransform(ctx);
-  }
-
-  private drawHeads(engine: Engine, sc: number) {
-    const { ctx } = this;
-    ctx.globalCompositeOperation = 'lighter';
-    const { x, y, life } = engine;
-    // LOD: con mucha carga, un único fill por grupo en lugar de un blit por objeto
-    const batched = engine.alive > LOD_THRESHOLD;
-    const density = Math.max(0.55, 1 - engine.alive / 14000);
-    for (let g = 0; g < GROUPS; g++) {
-      const n = this.bucketLen[g];
-      if (!n) continue;
-      const bucket = this.buckets[g];
-      if (batched && g !== G_COLL) {
-        const [r, gg, bb] = GROUP_COLORS[g];
-        const sz = (2.2 * GROUP_SIZE[g]) / Math.sqrt(sc);
-        const hs = sz / 2;
-        ctx.fillStyle = `rgba(${r},${gg},${bb},0.9)`;
-        ctx.beginPath();
-        for (let k = 0; k < n; k++) {
-          const i = bucket[k];
-          ctx.rect(x[i] - hs, y[i] - hs, sz, sz);
+  private updateHistory(engine: Engine) {
+    const cap = engine.capacity;
+    const { x, y, state, gen } = engine;
+    const { hx, hy, lastGen } = this;
+    const advanced = engine.time !== this.lastSimTime;
+    this.lastSimTime = engine.time;
+    if (advanced) this.head = (this.head + 1) % HIST;
+    const h = this.head;
+    for (let i = 0; i < cap; i++) {
+      if (state[i] === PState.DEAD) continue;
+      if (this.resetHistory || lastGen[i] !== gen[i]) {
+        lastGen[i] = gen[i];
+        for (let k = 0; k < HIST; k++) {
+          hx[k * cap + i] = x[i];
+          hy[k * cap + i] = y[i];
         }
-        ctx.fill();
-        continue;
+      } else if (advanced) {
+        hx[h * cap + i] = x[i];
+        hy[h * cap + i] = y[i];
       }
-      const sprite = this.sprites[g];
-      const size = (14 * GROUP_SIZE[g] * density) / Math.sqrt(sc);
-      const half = size / 2;
-      const fades = g === G_FRAG || g === G_DEFL;
-      for (let k = 0; k < n; k++) {
-        const i = bucket[k];
-        if (fades) ctx.globalAlpha = Math.min(1, life[i] * 1.2);
-        ctx.drawImage(sprite, x[i] - half, y[i] - half, size, size);
-      }
-      ctx.globalAlpha = 1;
     }
-    ctx.globalCompositeOperation = 'source-over';
+    this.resetHistory = false;
   }
 
-  private drawCore(engine: Engine, sc: number) {
-    const { ctx } = this;
+  private group(engine: Engine, i: number) {
+    const st = engine.state[i];
+    return st === PState.FRAGMENT ? G_FRAG : st === PState.DEFLECTED ? G_DEFL : st === PState.COLLIDED ? G_COLL : engine.kind[i];
+  }
+
+  private visible(engine: Engine, i: number) {
+    const st = engine.state[i];
+    return st !== PState.DEAD && !(st === PState.INJECT && engine.age[i] < 0);
+  }
+
+  private updateTrails(engine: Engine) {
+    const cap = engine.capacity;
+    const { hx, hy } = this;
+    const pos = posArray(this.trails);
+    const col = (this.trails.geometry.getAttribute('color') as THREE.BufferAttribute).array as Float32Array;
+    const h = this.head;
+    // muchas estelas se solapan sobre la misma banda: el alpha cae con la densidad
+    const fadeK = Math.min(1, Math.max(0.03, Math.pow(250 / Math.max(engine.alive, 1), 0.8)));
+    let v = 0;
+    for (let i = 0; i < cap; i++) {
+      if (!this.visible(engine, i)) continue;
+      const grp = this.group(engine, i);
+      const [r, g, b] = GROUP_COLORS[grp];
+      let base = (grp === G_FRAG ? 0.6 : 0.45) * fadeK;
+      if (grp === G_FRAG || grp === G_DEFL) base *= Math.min(1, engine.life[i] * 1.2);
+      for (let k = 0; k < HIST - 1; k++) {
+        const ia = ((h - k + HIST) % HIST) * cap + i;
+        const ib = ((h - k - 1 + HIST) % HIST) * cap + i;
+        const ax = hx[ia];
+        const ay = hy[ia];
+        const bx = hx[ib];
+        const by = hy[ib];
+        const dx = ax - bx;
+        const dy = ay - by;
+        if (dx * dx + dy * dy > 250000) break;
+        const a0 = base * (1 - k / (HIST - 1));
+        const a1 = base * (1 - (k + 1) / (HIST - 1));
+        let p = v * 3;
+        pos[p] = ax; pos[p + 1] = ay; pos[p + 2] = 0;
+        pos[p + 3] = bx; pos[p + 4] = by; pos[p + 5] = 0;
+        p = v * 4;
+        col[p] = r / 255; col[p + 1] = g / 255; col[p + 2] = b / 255; col[p + 3] = a0;
+        col[p + 4] = r / 255; col[p + 5] = g / 255; col[p + 6] = b / 255; col[p + 7] = a1;
+        v += 2;
+      }
+    }
+    touch(this.trails, v, 'position', 'color');
+  }
+
+  private updateHeads(engine: Engine) {
+    const cap = engine.capacity;
+    const geo = this.heads.geometry;
+    const pos = (geo.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+    const col = (geo.getAttribute('aColor') as THREE.BufferAttribute).array as Float32Array;
+    const size = (geo.getAttribute('aSize') as THREE.BufferAttribute).array as Float32Array;
+    const shape = (geo.getAttribute('aShape') as THREE.BufferAttribute).array as Float32Array;
+    const alpha = (geo.getAttribute('aAlpha') as THREE.BufferAttribute).array as Float32Array;
+    const density = Math.max(0.5, 1 - engine.alive / 12000);
+    let n = 0;
+    for (let i = 0; i < cap; i++) {
+      if (!this.visible(engine, i)) continue;
+      const grp = this.group(engine, i);
+      const c = GROUP_COLORS[grp];
+      pos[n * 3] = engine.x[i];
+      pos[n * 3 + 1] = engine.y[i];
+      pos[n * 3 + 2] = 0;
+      col[n * 3] = c[0] / 255;
+      col[n * 3 + 1] = c[1] / 255;
+      col[n * 3 + 2] = c[2] / 255;
+      size[n] = 14 * GROUP_SIZE[grp] * density;
+      shape[n] = GROUP_SHAPES[grp];
+      alpha[n] = grp === G_FRAG || grp === G_DEFL ? Math.min(1, engine.life[i] * 1.2) : 1;
+      n++;
+    }
+    touch(this.heads, n, 'position', 'aColor', 'aSize', 'aShape', 'aAlpha');
+    // tamaño en píxeles de framebuffer ∝ √(px por unidad de mundo)
+    this.headMat.uniforms.uScale.value = Math.sqrt(this.cssScale() * this.pixelRatio);
+    // ganancia por densidad: evita que miles de glows aditivos saturen a blanco
+    this.headMat.uniforms.uGain.value = Math.min(1, Math.max(0.09, Math.sqrt(220 / Math.max(n, 1))));
+  }
+
+  private updateCore(engine: Engine) {
     const pulse = 0.5 + 0.5 * Math.sin(this.t * 2.1);
     const flash = engine.coreFlash;
     const r = 18 + pulse * 3 + Math.sqrt(flash) * 9;
-    ctx.globalCompositeOperation = 'lighter';
-    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 5);
-    grad.addColorStop(0, 'rgba(255,250,236,1)');
-    grad.addColorStop(0.08, 'rgba(255,226,160,0.9)');
-    grad.addColorStop(0.25, `rgba(240,170,70,${0.26 + Math.min(flash, 2) * 0.06})`);
-    grad.addColorStop(0.6, 'rgba(160,100,30,0.06)');
-    grad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 5, 0, Math.PI * 2);
-    ctx.fill();
-
-    // anillos de choque tras impactos
-    if (flash > 0.05) {
-      ctx.strokeStyle = `rgba(${CREAM},${Math.min(0.5, flash * 0.2)})`;
-      ctx.lineWidth = 1 / sc;
-      ctx.beginPath();
-      const rr = r * (2 + ((this.t * 3) % 1) * 4);
-      ctx.arc(0, 0, rr, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.globalCompositeOperation = 'source-over';
+    this.core.scale.set(r * 10, r * 10, 1);
+    this.core.material.uniforms.uFlash.value = flash;
+    const sm = this.shock.material as THREE.LineBasicMaterial;
+    sm.opacity = flash > 0.05 ? Math.min(0.5, flash * 0.2) : 0;
+    const rr = r * (2 + ((this.t * 3) % 1) * 4);
+    this.shock.scale.set(rr, rr, 1);
   }
 
-  private drawLabels(engine: Engine) {
+  // -------------------------------------------------------------- overlay
+  private drawOverlay(engine: Engine) {
+    const ctx = this.octx;
+    const dpr = this.overlay.width / this.cssW;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.overlay.width, this.overlay.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const g = engine.geom;
+
+    if (this.options.grid) {
+      const dialR = Math.max(g.R * 1.55, 260) + 30;
+      ctx.fillStyle = `rgba(${GOLD},0.35)`;
+      ctx.font = `${Math.max(8, Math.min(14, 10 * this.camera.zoom))}px ui-monospace, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let k = 0; k < 12; k++) {
+        const a = (k / 12) * Math.PI * 2;
+        const [sx, sy] = this.worldToScreen(Math.cos(a) * dialR, Math.sin(a) * dialR);
+        ctx.fillText(String(k * 30).padStart(3, '0'), sx, sy);
+      }
+    }
+
     const o = this.options.labels;
     if (!LABEL_KEYS.some((k) => o[k])) return;
-    const g = engine.geom;
-    const items: { key: LabelKey; x: number; y: number; text: string; sub: string; dir: number }[] = [];
-
+    const items: { x: number; y: number; text: string; sub: string; dir: number }[] = [];
     if (o.inject) {
       g.sample(0);
-      items.push({ key: 'inject', x: g.sx, y: g.sy, text: 'INJECT', sub: `s=0.00 · ${engine.rainOn ? 'continuo' : 'ráfaga'}`, dir: 1 });
+      items.push({ x: g.sx, y: g.sy, text: 'INJECT', sub: `s=0.00 · ${engine.rainOn ? 'continuo' : 'ráfaga'}`, dir: 1 });
     }
     if (o.focus) {
       g.sample(1 / 12 + 1 / 24);
-      items.push({ key: 'focus', x: g.sx, y: g.sy, text: 'FOCUS', sub: `apert ±${(g.aperture / 2.5).toFixed(1)} m`, dir: 1 });
+      items.push({ x: g.sx, y: g.sy, text: 'FOCUS', sub: `apert ±${(g.aperture / 2.5).toFixed(1)} m`, dir: 1 });
     }
     if (o.accel) {
       const gaps = engine.gapPositions();
       g.sample(gaps[1] ?? 0.25);
-      items.push({ key: 'accel', x: g.sx, y: g.sy, text: 'ACCEL', sub: `RF ${g.f.toFixed(2)} MHz · A ${(g.A * 100).toFixed(0)}%`, dir: -1 });
+      items.push({ x: g.sx, y: g.sy, text: 'ACCEL', sub: `RF ${g.f.toFixed(2)} MHz · A ${(g.A * 100).toFixed(0)}%`, dir: -1 });
     }
-    if (o.impact) {
-      items.push({ key: 'impact', x: 0, y: 0, text: 'IMPACT', sub: `${engine.totals.impacts} hits`, dir: 1 });
-    }
+    if (o.impact) items.push({ x: 0, y: 0, text: 'IMPACT', sub: `${engine.totals.impacts} hits`, dir: 1 });
     if (o.decay) {
       const a = Math.PI * 0.78;
-      items.push({ key: 'decay', x: Math.cos(a) * g.R * 1.3, y: Math.sin(a) * g.R * 1.3, text: 'DECAY', sub: `${engine.totals.fragments} frag`, dir: -1 });
+      items.push({ x: Math.cos(a) * g.R * 1.3, y: Math.sin(a) * g.R * 1.3, text: 'DECAY', sub: `${engine.totals.fragments} frag`, dir: -1 });
     }
 
-    const { ctx, dpr } = this;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textBaseline = 'middle';
     for (const it of items) {
       const [sx, sy] = this.worldToScreen(it.x, it.y);
@@ -541,7 +756,6 @@ export class Renderer {
       ctx.fill();
       ctx.textAlign = it.dir > 0 ? 'left' : 'right';
       const tx = lx + 4 * it.dir;
-      ctx.fillStyle = `rgba(${CREAM},0.95)`;
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText(it.text, tx, ly - 7);
       ctx.fillStyle = `rgba(${GOLD},0.75)`;

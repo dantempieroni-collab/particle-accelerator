@@ -22,6 +22,7 @@ button, input { font-family: inherit; font-size: inherit; color: inherit; }
 .app { position: fixed; inset: 0; }
 .stage { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
 .stage.grabbing { cursor: grabbing; }
+.overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
 
 /* ---------- HUD layout ---------- */
 .hud { position: absolute; inset: 0; pointer-events: none; }

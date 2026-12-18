@@ -65,6 +65,8 @@ export class Engine {
   readonly sy = new Float32Array(CAPACITY);
   readonly injS = new Float32Array(CAPACITY);
   readonly fresh = new Uint8Array(CAPACITY);
+  /** Generación de cada slot: cambia al reutilizarlo (el renderer reinicia su estela). */
+  readonly gen = new Uint32Array(CAPACITY);
 
   private readonly free = new Int32Array(CAPACITY);
   private freeTop = 0;
@@ -113,6 +115,7 @@ export class Engine {
     const i = this.free[--this.freeTop];
     this.alive++;
     this.fresh[i] = 1;
+    this.gen[i]++;
     return i;
   }
 
