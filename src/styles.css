@@ -238,3 +238,6 @@ button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
   input[type=range]::-webkit-slider-thumb { width: 18px; height: 18px; margin-top: -9px; }
   input[type=range]::-moz-range-thumb { width: 16px; height: 16px; }
 }
+
+.preset-sym.emoji { font-size: 15px; text-shadow: none; width: 24px; text-align: center; }
+.hint.note { color: var(--cream); opacity: .8; margin: 0 0 4px; }

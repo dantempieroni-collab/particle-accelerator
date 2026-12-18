@@ -19,7 +19,7 @@
 import { Geometry, WORLD_PER_METER } from './geometry';
 import { RNG } from './rng';
 import { PState, type FieldParams, type Snapshot, type Totals } from './types';
-import { OBJECT_KINDS, SWARM_KEY, SWARM_MIX, kindByKey } from '../presets/objects';
+import { MIXES, OBJECT_KINDS, kindByKey } from '../presets/objects';
 
 export const CAPACITY = 16384;
 const FIXED_DT = 1 / 120;
@@ -165,13 +165,16 @@ export class Engine {
 
   // -------------------------------------------------------------- spawning
   private pickKind(preset: string): number {
-    if (preset !== SWARM_KEY) return kindByKey(preset)?.id ?? 1;
-    let r = this.rng.next();
-    for (let k = 0; k < SWARM_MIX.length; k++) {
-      r -= SWARM_MIX[k];
-      if (r <= 0) return k;
+    const mix = MIXES[preset];
+    if (!mix) return kindByKey(preset)?.id ?? 1;
+    let total = 0;
+    for (const m of mix) total += m.w;
+    let r = this.rng.next() * total;
+    for (const m of mix) {
+      r -= m.w;
+      if (r <= 0) return kindByKey(m.key)?.id ?? 1;
     }
-    return 0;
+    return kindByKey(mix[0].key)?.id ?? 1;
   }
 
   /**
@@ -439,7 +442,7 @@ export class Engine {
           if (k >= 1) {
             this.totals.impacts++;
             this.addEvent();
-            this.coreFlash = Math.min(this.coreFlash + 0.08 + this.E[i] * 0.01, 4);
+            this.coreFlash = Math.min(this.coreFlash + 0.08 + Math.min(this.E[i] * 0.01, 0.12), 4);
             const kd = OBJECT_KINDS[this.kind[i]];
             this.vx[i] = this.vy[i] = 0;
             const sp = 260 + 380 * Math.min(this.E[i] / emaxUnit, 3);

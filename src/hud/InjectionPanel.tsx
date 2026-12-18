@@ -1,5 +1,6 @@
 import { BURST_SIZES, INJECT_PRESETS, OBJECT_KINDS, STRESS_LEVELS, kindByKey } from '../presets/objects';
 import type { Snapshot } from '../sim/types';
+import type { InjectPreset } from '../presets/objects';
 import { Btn, Panel, Section, Slider, Toggle, fmt } from './ui';
 
 interface Props {
@@ -22,30 +23,31 @@ export function InjectionPanel(p: Props) {
   const load = p.snap ? p.snap.alive / p.snap.capacity : 0;
   return (
     <Panel title="INYECCIÓN // CARGA" tag="F2" className="right">
-      <Section label="Objeto / muestra">
-        <div className="preset-grid">
-          {INJECT_PRESETS.map((ip) => {
-            const k = kindByKey(ip.key);
-            const color = k ? `rgb(${k.color.join(',')})` : 'var(--cream)';
-            return (
-              <button key={ip.key} className={`preset ${p.preset === ip.key ? 'active' : ''}`}
-                onClick={() => p.setPreset(ip.key)} title={ip.name}>
-                <span className="preset-sym" style={{ color }}>{ip.short}</span>
-                <span className="preset-name">{ip.name}</span>
-              </button>
-            );
-          })}
-        </div>
+      <Section label="Partículas">
+        <PresetGrid items={INJECT_PRESETS.filter((ip) => ip.category === 'particle')} value={p.preset} onPick={p.setPreset} />
+      </Section>
+      <Section label="Objetos cotidianos" right={<span className="dim">al acelerador</span>}>
+        <PresetGrid items={INJECT_PRESETS.filter((ip) => ip.category === 'everyday')} value={p.preset} onPick={p.setPreset} />
+      </Section>
+      <Section label={kd ? kd.name : 'Mezcla'}>
         {kd ? (
-          <div className="kv-grid">
-            <span>masa</span><b>{kd.mass} GeV/c²</b>
-            <span>carga</span><b>{kd.charge > 0 ? '+' : ''}{kd.charge} e</b>
-            <span>E₀</span><b>{kd.energy0} GeV</b>
-            <span>f resonante</span>
-            <b className={Math.abs(kd.resonance - p.frequency) < 1.5 ? 'ok' : 'warn'}>{kd.resonance} MHz</b>
-          </div>
+          <>
+            {kd.note && <div className="hint note">{kd.note}</div>}
+            <div className="kv-grid">
+              {kd.realMass && (<><span>masa real</span><b>{kd.realMass}</b></>)}
+              <span>masa (sim)</span><b>{kd.mass} GeV/c²</b>
+              <span>{kd.category === 'everyday' ? 'carga inducida' : 'carga'}</span><b>{kd.charge > 0 ? '+' : ''}{kd.charge} e</b>
+              <span>E₀</span><b>{fmtE(kd.energy0)} GeV</b>
+              <span>f resonante</span>
+              <b className={Math.abs(kd.resonance - p.frequency) < 1.5 ? 'ok' : 'warn'}>{kd.resonance} MHz</b>
+            </div>
+          </>
         ) : (
-          <div className="hint">mezcla ponderada de {OBJECT_KINDS.length} tipos con distintas masas, cargas y resonancias.</div>
+          <div className="hint">
+            {p.preset === 'everyday'
+              ? 'Mezcla de todos los objetos cotidianos: manzanas, edificios, vacas, pianos…'
+              : `Mezcla ponderada de los ${OBJECT_KINDS.filter((k) => k.category === 'particle').length} tipos de partícula, con distintas masas, cargas y resonancias.`}
+          </div>
         )}
       </Section>
 
@@ -76,5 +78,25 @@ export function InjectionPanel(p: Props) {
         <div className="dim small">pool {p.snap ? fmt(p.snap.alive) : 0} / {p.snap ? fmt(p.snap.capacity) : 0} slots</div>
       </Section>
     </Panel>
+  );
+}
+
+const fmtE = (e: number) => (e < 1 ? e.toFixed(2) : e.toFixed(1));
+
+function PresetGrid({ items, value, onPick }: { items: InjectPreset[]; value: string; onPick: (k: string) => void }) {
+  return (
+    <div className="preset-grid">
+      {items.map((ip) => {
+        const k = kindByKey(ip.key);
+        const color = k ? `rgb(${k.color.join(',')})` : 'var(--cream)';
+        return (
+          <button key={ip.key} className={`preset ${value === ip.key ? 'active' : ''}`}
+            onClick={() => onPick(ip.key)} title={ip.name}>
+            <span className={`preset-sym ${ip.category === 'everyday' ? 'emoji' : ''}`} style={{ color }}>{ip.short}</span>
+            <span className="preset-name">{ip.name}</span>
+          </button>
+        );
+      })}
+    </div>
   );
 }

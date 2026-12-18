@@ -26,6 +26,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Engine } from '../sim/engine';
 import { Geometry } from '../sim/geometry';
 import { PState } from '../sim/types';
+import { buildModel } from './models';
 import { OBJECT_KINDS, type ShapeKind } from '../presets/objects';
 
 export type LabelKey = 'inject' | 'focus' | 'accel' | 'impact' | 'decay';
@@ -70,6 +71,15 @@ const GROUP_COLORS: [number, number, number][] = [
   [255, 255, 255], // colisión (flash)
 ];
 const SHAPE_ID: Record<ShapeKind, number> = { dot: 0, square: 1, diamond: 2, ring: 3, cross: 4 };
+/** Color de los fragmentos por tipo: partículas → crema; objetos cotidianos → su propio color. */
+const FRAG_COLORS: [number, number, number][] = OBJECT_KINDS.map((k) =>
+  k.category === 'everyday'
+    ? [k.color[0] * 0.8 + 255 * 0.2, k.color[1] * 0.8 + 236 * 0.2, k.color[2] * 0.8 + 200 * 0.2]
+    : [255, 236, 200],
+);
+const IS_MODEL: boolean[] = OBJECT_KINDS.map((k) => !!k.model);
+/** Máximo de instancias por modelo (cubre una prueba de estrés de un solo tipo). */
+const MODEL_CAP = 6000;
 const GROUP_SHAPES: number[] = [...OBJECT_KINDS.map((k) => SHAPE_ID[k.shape]), 0, 0, 0];
 const GROUP_SIZE: number[] = [...OBJECT_KINDS.map((k) => k.size), 0.7, 0.9, 2.6];
 
@@ -281,6 +291,20 @@ export class Renderer {
   private t = 0;
   private lastDialR = -1;
   private readonly tmp = new THREE.Vector3();
+  /** Una InstancedMesh por tipo de objeto cotidiano (índice = id de tipo). */
+  private readonly models: (THREE.InstancedMesh | null)[] = [];
+  private readonly modelMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    flatShading: true,
+    roughness: 0.55,
+    metalness: 0.1,
+    emissive: new THREE.Color(0x1a140a),
+  });
+  private readonly coreLight = new THREE.PointLight(0xffd59a, 3, 0, 0);
+  private readonly mtx = new THREE.Matrix4();
+  private readonly quat = new THREE.Quaternion();
+  private readonly euler = new THREE.Euler();
+  private readonly scl = new THREE.Vector3();
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -391,6 +415,25 @@ export class Renderer {
     this.heads.frustumCulled = false;
     this.heads.renderOrder = 10;
     this.world.add(this.heads);
+
+    // objetos cotidianos: modelos low-poly instanciados, iluminados por el núcleo
+    for (const k of OBJECT_KINDS) {
+      if (!k.model) {
+        this.models.push(null);
+        continue;
+      }
+      const mesh = new THREE.InstancedMesh(buildModel(k.model), this.modelMat, MODEL_CAP);
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.count = 0;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 5;
+      this.models.push(mesh);
+      this.world.add(mesh);
+    }
+    this.scene.add(new THREE.HemisphereLight(0xfff0d8, 0x2a1d0c, 1.6));
+    const sun = new THREE.DirectionalLight(0xfff4e0, 1.4);
+    sun.position.set(300, 800, 400);
+    this.scene.add(sun, this.coreLight);
 
     // núcleo
     this.core = new THREE.Mesh(
@@ -514,6 +557,7 @@ export class Renderer {
     this.trails.visible = o.trails;
     if (o.trails) this.updateTrails(engine);
     this.updateHeads(engine);
+    this.updateModels(engine);
     this.updateCore(engine);
 
     this.bloom.enabled = o.bloom;
@@ -672,9 +716,11 @@ export class Renderer {
     for (let i = 0; i < cap; i++) {
       if (!this.visible(engine, i)) continue;
       const grp = this.group(engine, i);
-      const [r, g, b] = GROUP_COLORS[grp];
+      const [r, g, b] = grp === G_FRAG ? FRAG_COLORS[engine.kind[i]] : GROUP_COLORS[grp];
       let base = (grp === G_FRAG ? 0.6 : 0.45) * fadeK;
       if (grp === G_FRAG || grp === G_DEFL) base *= Math.min(1, engine.life[i] * 1.2);
+      // los objetos con modelo 3D llevan una estela más tenue para no taparlos
+      if (grp !== G_FRAG && IS_MODEL[engine.kind[i]]) base *= 0.3;
       for (let k = 0; k < HIST - 1; k++) {
         const ia = ((h - k + HIST) % HIST) * cap + i;
         const ib = ((h - k - 1 + HIST) % HIST) * cap + i;
@@ -699,6 +745,45 @@ export class Renderer {
     touch(this.trails, v, 'position', 'color');
   }
 
+  private updateModels(engine: Engine) {
+    const counts = new Int32Array(this.models.length);
+    const cap = engine.capacity;
+    const { state, kind, age, life, x, y, z } = engine;
+    for (let i = 0; i < cap; i++) {
+      const k = kind[i];
+      const mesh = this.models[k];
+      if (!mesh || !this.visible(engine, i)) continue;
+      const st = state[i];
+      if (st === PState.FRAGMENT) continue;
+      const n = counts[k];
+      if (n >= MODEL_CAP) continue;
+      // giro propio de cada objeto, distinto por slot
+      const a = Math.max(0, age[i]) + (i % 97) * 0.37;
+      const spin = 0.6 + (i % 5) * 0.25;
+      this.euler.set(a * spin * 0.9 + i, a * spin * 1.3 + i * 0.5, a * spin * 0.6);
+      this.quat.setFromEuler(this.euler);
+      let sc = OBJECT_KINDS[k].modelSize ?? 12;
+      if (st === PState.DEFLECTED) sc *= Math.min(1, life[i] * 0.9);
+      else if (st === PState.COLLIDED) sc *= 1.25;
+      this.scl.set(sc, sc, sc);
+      this.tmp.set(x[i], z[i], y[i]);
+      this.mtx.compose(this.tmp, this.quat, this.scl);
+      mesh.setMatrixAt(n, this.mtx);
+      counts[k] = n + 1;
+    }
+    for (let k = 0; k < this.models.length; k++) {
+      const mesh = this.models[k];
+      if (!mesh) continue;
+      mesh.count = counts[k];
+      if (counts[k]) {
+        mesh.instanceMatrix.clearUpdateRanges();
+        mesh.instanceMatrix.addUpdateRange(0, counts[k] * 16);
+        mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+    this.coreLight.intensity = 1.2 + Math.min(engine.coreFlash, 4) * 0.5;
+  }
+
   private updateHeads(engine: Engine) {
     const cap = engine.capacity;
     const geo = this.heads.geometry;
@@ -712,7 +797,9 @@ export class Renderer {
     for (let i = 0; i < cap; i++) {
       if (!this.visible(engine, i)) continue;
       const grp = this.group(engine, i);
-      const c = GROUP_COLORS[grp];
+      // los objetos cotidianos se dibujan como modelo 3D (salvo fragmentos y el flash de choque)
+      if (IS_MODEL[engine.kind[i]] && grp !== G_FRAG && grp !== G_COLL) continue;
+      const c = grp === G_FRAG ? FRAG_COLORS[engine.kind[i]] : GROUP_COLORS[grp];
       pos[n * 3] = engine.x[i];
       pos[n * 3 + 1] = engine.z[i];
       pos[n * 3 + 2] = engine.y[i];
