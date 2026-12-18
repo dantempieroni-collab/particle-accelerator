@@ -8,6 +8,12 @@ import { InjectionPanel } from './hud/InjectionPanel';
 import { TelemetryPanel } from './hud/TelemetryPanel';
 import { TopBar } from './hud/TopBar';
 
+/** Estado que sobrevive a una recarga del visor (window.claude.hot, si existe). */
+interface HotState { params?: UIParams }
+interface HotApi { data?: HotState; snapshot?: (fn: () => HotState) => void }
+const hot = (globalThis as unknown as { claude?: { hot?: HotApi } }).claude?.hot;
+const saved: HotState = hot?.data ?? {};
+
 const INITIAL_PARAMS: UIParams = { radius: 110, frequency: 1, amplitude: 0.7, phaseDeg: 0 };
 const INITIAL_SEED = '1337';
 
@@ -24,7 +30,7 @@ export default function App() {
   const engineRef = useRef<Engine | null>(null);
   const rendererRef = useRef<Renderer | null>(null);
 
-  const [params, setParams] = useState<UIParams>(INITIAL_PARAMS);
+  const [params, setParams] = useState<UIParams>(saved.params ?? INITIAL_PARAMS);
   const [paused, setPaused] = useState(false);
   const [timeScale, setTimeScale] = useState(1);
   const [seedText, setSeedText] = useState(INITIAL_SEED);
@@ -37,15 +43,20 @@ export default function App() {
   const [fps, setFps] = useState(60);
   const [resScale, setResScale] = useState(1);
   const [hudVisible, setHudVisible] = useState(true);
+  const hotRef = useRef<HotState>({});
+  hotRef.current = { params };
 
   // refs leídas por el loop (evitan re-crear el rAF)
+  useEffect(() => {
+    hot?.snapshot?.(() => hotRef.current);
+  }, []);
   const pausedRef = useRef(paused);
   const timeScaleRef = useRef(timeScale);
   pausedRef.current = paused;
   timeScaleRef.current = timeScale;
 
   if (!engineRef.current) {
-    engineRef.current = new Engine(toField(INITIAL_PARAMS), seedFromString(INITIAL_SEED));
+    engineRef.current = new Engine(toField(saved.params ?? INITIAL_PARAMS), seedFromString(INITIAL_SEED));
     engineRef.current.inject('proton', 240, 1.6);
   }
 
@@ -129,56 +140,14 @@ export default function App() {
     e.reset(seedFromString(seedText), toField(params));
     rendererRef.current?.clearTrails();
   }, [seedText, params]);
-  const onResetView = useCallback(() => rendererRef.current?.camera.reset(), []);
+  const onResetView = useCallback(() => rendererRef.current?.resetView(), []);
 
-  // ---- cámara: zoom con rueda, pan con arrastre
+  // ---- cámara: OrbitControls (renderer) + doble clic para centrar
   useEffect(() => {
     const canvas = canvasRef.current!;
-    const center = (e: { clientX: number; clientY: number }) => {
-      const r = canvas.getBoundingClientRect();
-      return [e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2] as const;
-    };
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const [cx, cy] = center(e);
-      rendererRef.current?.camera.zoomAt(Math.exp(-e.deltaY * 0.0015), cx, cy);
-    };
-    let dragging = false;
-    let lx = 0;
-    let ly = 0;
-    const onDown = (e: PointerEvent) => {
-      dragging = true;
-      lx = e.clientX;
-      ly = e.clientY;
-      canvas.setPointerCapture(e.pointerId);
-      canvas.classList.add('grabbing');
-    };
-    const onMove = (e: PointerEvent) => {
-      if (!dragging) return;
-      rendererRef.current?.camera.pan(e.clientX - lx, e.clientY - ly);
-      lx = e.clientX;
-      ly = e.clientY;
-    };
-    const onUp = (e: PointerEvent) => {
-      dragging = false;
-      canvas.releasePointerCapture?.(e.pointerId);
-      canvas.classList.remove('grabbing');
-    };
-    const onDbl = () => rendererRef.current?.camera.reset();
-    canvas.addEventListener('wheel', onWheel, { passive: false });
-    canvas.addEventListener('pointerdown', onDown);
-    canvas.addEventListener('pointermove', onMove);
-    canvas.addEventListener('pointerup', onUp);
-    canvas.addEventListener('pointercancel', onUp);
+    const onDbl = () => rendererRef.current?.resetView();
     canvas.addEventListener('dblclick', onDbl);
-    return () => {
-      canvas.removeEventListener('wheel', onWheel);
-      canvas.removeEventListener('pointerdown', onDown);
-      canvas.removeEventListener('pointermove', onMove);
-      canvas.removeEventListener('pointerup', onUp);
-      canvas.removeEventListener('pointercancel', onUp);
-      canvas.removeEventListener('dblclick', onDbl);
-    };
+    return () => canvas.removeEventListener('dblclick', onDbl);
   }, []);
 
   // ---- atajos de teclado
@@ -186,6 +155,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' && (e.target as HTMLInputElement).type !== 'range') return;
+
       switch (e.key.toLowerCase()) {
         case ' ':
           e.preventDefault();
@@ -203,6 +173,11 @@ export default function App() {
         case 'v':
           onResetView();
           break;
+        case 'o': {
+          const c = rendererRef.current?.controls;
+          if (c) c.autoRotate = !c.autoRotate;
+          break;
+        }
         case 'h':
           setHudVisible((v) => !v);
           break;
@@ -263,7 +238,7 @@ export default function App() {
       <div className="keys">
         <span>[espacio] pausa</span><span>[B] ráfaga</span><span>[I] lluvia</span><span>[S] lento</span>
         <span>[C] limpiar</span><span>[R] reset</span><span>[L] etiquetas</span><span>[H] HUD</span>
-        <span>rueda: zoom · arrastrar: pan · doble clic: centrar</span>
+        <span>[O] órbita</span><span>arrastrar: girar · clic der.: desplazar · rueda: zoom · doble clic: centrar</span>
       </div>
     </div>
   );

@@ -56,6 +56,13 @@ export class Engine {
   readonly py = new Float32Array(CAPACITY);
   readonly vx = new Float32Array(CAPACITY);
   readonly vy = new Float32Array(CAPACITY);
+  /** Altura (eje vertical 3D) y su velocidad. */
+  readonly z = new Float32Array(CAPACITY);
+  readonly vz = new Float32Array(CAPACITY);
+  /** Oscilación betatrón vertical. */
+  readonly offZ = new Float32Array(CAPACITY);
+  readonly offZV = new Float32Array(CAPACITY);
+  readonly sz = new Float32Array(CAPACITY);
   readonly E = new Float32Array(CAPACITY);
   readonly m = new Float32Array(CAPACITY);
   readonly q = new Float32Array(CAPACITY);
@@ -189,6 +196,8 @@ export class Engine {
       this.life[i] = 0;
       this.off[i] = rng.gauss() * g.aperture * 0.15;
       this.offV[i] = rng.gauss() * 4;
+      this.offZ[i] = rng.gauss() * g.aperture * 0.12;
+      this.offZV[i] = rng.gauss() * 3;
       this.injS[i] = rng.range(-0.012, 0.012);
       // fuente del inyector: fuera de la guía, detrás del punto de inyección
       g.sample(this.injS[i]);
@@ -198,7 +207,10 @@ export class Engine {
       this.sy[i] = g.sy + g.sny * dist + g.snx * lat;
       this.x[i] = this.px[i] = this.sx[i];
       this.y[i] = this.py[i] = this.sy[i];
-      this.vx[i] = this.vy[i] = 0;
+      this.vx[i] = this.vy[i] = this.vz[i] = 0;
+      // el inyector está elevado sobre el plano del anillo
+      this.sz[i] = g.R * rng.range(0.28, 0.5);
+      this.z[i] = this.sz[i];
     }
     this.totals.injected += n;
     return n;
@@ -220,6 +232,8 @@ export class Engine {
       const sp = speed * rng.range(0.35, 1);
       this.vx[j] = Math.cos(a) * sp + (inheritV ? this.vx[i] * 0.6 : 0);
       this.vy[j] = Math.sin(a) * sp + (inheritV ? this.vy[i] * 0.6 : 0);
+      this.vz[j] = (rng.next() - 0.5) * sp * 0.9;
+      this.z[j] = this.z[i];
       this.x[j] = this.px[j] = this.x[i];
       this.y[j] = this.py[j] = this.y[i];
       this.age[j] = 0;
@@ -317,6 +331,7 @@ export class Engine {
           if (age < 0) {
             this.x[i] = this.sx[i];
             this.y[i] = this.sy[i];
+            this.z[i] = this.sz[i];
             break;
           }
           const k = Math.min(age / INJECT_TIME, 1);
@@ -328,6 +343,7 @@ export class Engine {
           const bend = Math.sin(e * Math.PI) * g.R * 0.12;
           this.x[i] = this.sx[i] + (tx - this.sx[i]) * e - g.sny * bend * (1 - e);
           this.y[i] = this.sy[i] + (ty - this.sy[i]) * e + g.snx * bend * (1 - e);
+          this.z[i] = this.sz[i] + (this.offZ[i] - this.sz[i]) * e;
           if (k >= 1) {
             state[i] = PState.ACCEL;
             s[i] = this.injS[i] - Math.floor(this.injS[i]);
@@ -364,18 +380,25 @@ export class Engine {
           if (absq === 0) ov += rng.gauss() * 30 * sqdt;
           this.offV[i] = ov;
           this.off[i] += ov * dt;
+          // vertical: enfoque algo más fuerte, mismo ruido del régimen
+          let ozv = this.offZV[i];
+          ozv += (-(absq > 0 ? 64 : 0) * this.offZ[i] - 0.6 * ozv) * dt + rng.gauss() * sigma * 0.6 * sqdt;
+          if (absq === 0) ozv += rng.gauss() * 20 * sqdt;
+          this.offZV[i] = ozv;
+          this.offZ[i] += ozv * dt;
 
           g.sample(s[i]);
           const xx = g.sx + g.snx * this.off[i];
           const yy = g.sy + g.sny * this.off[i];
 
-          if (Math.abs(this.off[i]) > ap) {
+          if (Math.abs(this.off[i]) > ap || Math.abs(this.offZ[i]) > ap * 0.8) {
             // pérdida: sale tangente a la guía con un empujón lateral
             state[i] = PState.DEFLECTED;
             const v = beta * C_WORLD;
             const sgn = this.off[i] > 0 ? 1 : -1;
             this.vx[i] = -g.sny * v + g.snx * sgn * 90;
             this.vy[i] = g.snx * v + g.sny * sgn * 90;
+            this.vz[i] = Math.sign(this.offZ[i]) * 70;
             this.life[i] = 1.4;
             this.age[i] = 0;
             this.totals.lost++;
@@ -384,6 +407,7 @@ export class Engine {
             state[i] = PState.IMPACT;
             this.sx[i] = xx;
             this.sy[i] = yy;
+            this.sz[i] = this.offZ[i];
             this.age[i] = 0;
           } else {
             const sec = (s[i] * SECTORS) | 0;
@@ -392,12 +416,14 @@ export class Engine {
               this.age[i] = 0;
               this.vx[i] = -g.sny * beta * C_WORLD;
               this.vy[i] = g.snx * beta * C_WORLD;
+              this.vz[i] = 0;
               this.totals.collisions++;
               this.addEvent();
             }
           }
           this.x[i] = xx;
           this.y[i] = yy;
+          this.z[i] = this.offZ[i];
           break;
         }
 
@@ -409,6 +435,7 @@ export class Engine {
           const a = a0 + k * 2.4;
           this.x[i] = Math.cos(a) * r;
           this.y[i] = Math.sin(a) * r;
+          this.z[i] = this.sz[i] * Math.pow(1 - k, 1.35);
           if (k >= 1) {
             this.totals.impacts++;
             this.addEvent();
@@ -435,9 +462,11 @@ export class Engine {
         case PState.DEFLECTED: {
           this.x[i] += this.vx[i] * dt;
           this.y[i] += this.vy[i] * dt;
+          this.z[i] += this.vz[i] * dt;
           if (st === PState.FRAGMENT) {
             this.vx[i] *= drag;
             this.vy[i] *= drag;
+            this.vz[i] *= drag;
           }
           this.life[i] -= dt;
           if (this.life[i] <= 0) this.kill(i);

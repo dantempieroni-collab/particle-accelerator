@@ -1,7 +1,9 @@
 /**
  * Renderer WebGL con three.js.
  *
- * Escena (cámara ortográfica, vista cenital):
+ * Escena 3D (cámara en perspectiva con OrbitControls, estilo juego):
+ *   · el plano del acelerador es XZ; Y es la altura (betatrón vertical, inyector
+ *     elevado, fragmentos que salen en 3D)
  *   · fondo: quad a pantalla completa con viñeta cálida
  *   · retícula polar + dial de ticks
  *   · guías del acelerador (curva viva, paredes ±apertura, iso-líneas de campo,
@@ -20,11 +22,11 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Engine } from '../sim/engine';
 import { Geometry } from '../sim/geometry';
 import { PState } from '../sim/types';
 import { OBJECT_KINDS, type ShapeKind } from '../presets/objects';
-import { Camera } from './camera';
 
 export type LabelKey = 'inject' | 'focus' | 'accel' | 'impact' | 'decay';
 export const LABEL_KEYS: LabelKey[] = ['inject', 'focus', 'accel', 'impact', 'decay'];
@@ -93,8 +95,9 @@ const HEAD_VERT = /* glsl */ `
     vColor = aColor;
     vShape = aShape;
     vAlpha = aAlpha * uGain;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = aSize * uScale;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    gl_PointSize = clamp(aSize * uScale / -mv.z, 1.5, 72.0);
   }
 `;
 
@@ -226,19 +229,18 @@ function touch(obj: THREE.Object3D & { geometry: THREE.BufferGeometry }, count: 
 
 // ------------------------------------------------------------------ renderer
 export class Renderer {
-  readonly camera = new Camera();
   options: RenderOptions = structuredClone(DEFAULT_RENDER_OPTIONS);
   /** Escala interna de resolución (0.5–1), controlada por la resolución dinámica. */
   resolutionScale = 1;
 
   private readonly gl: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
-  private readonly cam = new THREE.OrthographicCamera(-1, 1, 1, -1, -10, 10);
+  private readonly cam = new THREE.PerspectiveCamera(50, 1, 5, 30000);
+  readonly controls: OrbitControls;
   private readonly composer: EffectComposer;
   private readonly bloom: UnrealBloomPass;
   private readonly octx: CanvasRenderingContext2D;
 
-  /** Grupo de mundo: y invertida para usar las mismas coordenadas que el motor. */
   private readonly world = new THREE.Group();
   private readonly gridGroup = new THREE.Group();
   private readonly guideGroup = new THREE.Group();
@@ -253,6 +255,10 @@ export class Renderer {
   private readonly rays: THREE.LineSegments;
   private readonly gaps: THREE.LineSegments;
   private readonly quads: THREE.Points;
+  private readonly pillars: THREE.LineSegments;
+  private readonly railUp: THREE.Line;
+  private readonly railDown: THREE.Line;
+  private readonly beam: THREE.LineSegments;
   private readonly inject: THREE.LineSegments;
   private readonly trails: THREE.LineSegments;
   private readonly heads: THREE.Points;
@@ -263,6 +269,7 @@ export class Renderer {
   // historia de estelas
   private readonly hx: Float32Array;
   private readonly hy: Float32Array;
+  private readonly hz: Float32Array;
   private readonly lastGen: Uint32Array;
   private head = 0;
   private lastSimTime = -1;
@@ -273,6 +280,7 @@ export class Renderer {
   private pixelRatio = 1;
   private t = 0;
   private lastDialR = -1;
+  private readonly tmp = new THREE.Vector3();
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -284,8 +292,17 @@ export class Renderer {
     this.gl.setClearColor(0x050504, 1);
     this.octx = overlay.getContext('2d')!;
 
-    this.world.scale.y = -1;
+    // motor (x, y, z=altura) → three (x, altura, y)
     this.scene.add(this.world);
+    this.controls = new OrbitControls(this.cam, canvas);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.minDistance = 90;
+    this.controls.maxDistance = 4200;
+    this.controls.maxPolarAngle = Math.PI * 0.62;
+    this.controls.autoRotateSpeed = 0.6;
+    this.controls.zoomToCursor = true;
+    this.resetView();
     this.world.add(this.gridGroup, this.guideGroup);
 
     // fondo
@@ -309,10 +326,10 @@ export class Renderer {
       for (let k = 0; k < 128; k++) {
         const a0 = (k / 128) * Math.PI * 2;
         const a1 = ((k + 1) / 128) * Math.PI * 2;
-        gridPts.push(Math.cos(a0) * r, Math.sin(a0) * r, 0, Math.cos(a1) * r, Math.sin(a1) * r, 0);
+        gridPts.push(Math.cos(a0) * r, 0, Math.sin(a0) * r, Math.cos(a1) * r, 0, Math.sin(a1) * r);
       }
     }
-    gridPts.push(-1100, 0, 0, 1100, 0, 0, 0, -1100, 0, 0, 1100, 0);
+    gridPts.push(-1100, 0, 0, 1100, 0, 0, 0, 0, -1100, 0, 0, 1100);
     const gridGeo = new THREE.BufferGeometry();
     gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(gridPts, 3));
     const grid = new THREE.LineSegments(gridGeo, lineMat(C_GOLD, 0.06));
@@ -331,6 +348,10 @@ export class Renderer {
     this.wallIn = makeLine(N + 1, C_GOLD, 0.28, -38);
     this.wallOut = makeLine(N + 1, C_GOLD, 0.28, -38);
     this.path = makeLine(N + 1, C_GOLD, 0.8, -37);
+    this.railUp = makeLine(N + 1, C_GOLD, 0.16, -38);
+    this.railDown = makeLine(N + 1, C_GOLD, 0.16, -38);
+    this.pillars = makeSegments(12, C_GOLD, 0.35, -38);
+    this.beam = makeSegments(2, new THREE.Color(1, 1, 1), 1, 19, true);
     this.gaps = makeSegments(8, C_CREAM, 0.8, -36);
     this.inject = makeSegments(MAX_DASHES, C_GOLD, 0.35, -36);
     const qGeo = new THREE.BufferGeometry();
@@ -340,11 +361,12 @@ export class Renderer {
       new THREE.PointsMaterial({ color: C_GOLD, size: 4, sizeAttenuation: false, transparent: true, opacity: 0.6, depthTest: false }),
     );
     this.quads.frustumCulled = false;
-    this.guideGroup.add(this.rays, this.wallIn, this.wallOut, this.path, this.gaps, this.inject, this.quads);
+    this.guideGroup.add(this.rays, this.wallIn, this.wallOut, this.path, this.railUp, this.railDown, this.pillars, this.gaps, this.inject, this.quads);
 
     // estelas
     this.hx = new Float32Array(HIST * capacity);
     this.hy = new Float32Array(HIST * capacity);
+    this.hz = new Float32Array(HIST * capacity);
     this.lastGen = new Uint32Array(capacity);
     this.trails = makeSegments(capacity * (HIST - 1), new THREE.Color(1, 1, 1), 1, 0, true);
     this.world.add(this.trails);
@@ -387,13 +409,13 @@ export class Renderer {
     const shockPts: number[] = [];
     for (let k = 0; k <= 96; k++) {
       const a = (k / 96) * Math.PI * 2;
-      shockPts.push(Math.cos(a), Math.sin(a), 0);
+      shockPts.push(Math.cos(a), 0, Math.sin(a));
     }
     const shockGeo = new THREE.BufferGeometry();
     shockGeo.setAttribute('position', new THREE.Float32BufferAttribute(shockPts, 3));
     this.shock = new THREE.Line(shockGeo, lineMat(C_CREAM, 0));
     this.shock.renderOrder = 21;
-    this.world.add(this.core, this.shock);
+    this.world.add(this.core, this.shock, this.beam);
 
     // post-proceso
     this.composer = new EffectComposer(this.gl);
@@ -410,6 +432,7 @@ export class Renderer {
       if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
       else mat?.dispose();
     });
+    this.controls.dispose();
     this.bloom.dispose();
     this.composer.dispose();
     this.gl.dispose();
@@ -438,29 +461,27 @@ export class Renderer {
     this.overlay.height = Math.floor(cssH * odpr);
   }
 
-  /** Píxeles CSS por unidad de mundo. */
-  private cssScale() {
-    return (Math.min(this.cssW, this.cssH) / 1150) * this.camera.zoom;
+  /** Vista inicial: tres cuartos, mirando al núcleo. */
+  resetView() {
+    this.cam.position.set(0, 560, 760);
+    this.controls.target.set(0, 0, 0);
+    this.controls.update();
   }
 
   private updateCamera() {
-    const s = this.cssScale();
-    const hw = this.cssW / 2 / s;
-    const hh = this.cssH / 2 / s;
-    const cx = -this.camera.panX / s;
-    const cy = this.camera.panY / s;
-    const c = this.cam;
-    c.left = cx - hw;
-    c.right = cx + hw;
-    c.top = cy + hh;
-    c.bottom = cy - hh;
-    c.updateProjectionMatrix();
+    const aspect = this.cssW / this.cssH;
+    if (this.cam.aspect !== aspect) {
+      this.cam.aspect = aspect;
+      this.cam.updateProjectionMatrix();
+    }
+    this.controls.update();
   }
 
-  /** Mundo → píxeles CSS. */
-  worldToScreen(wx: number, wy: number): [number, number] {
-    const s = this.cssScale();
-    return [this.cssW / 2 + this.camera.panX + wx * s, this.cssH / 2 + this.camera.panY + wy * s];
+  /** Mundo del motor (x, y, altura) → píxeles CSS; null si queda detrás de la cámara. */
+  worldToScreen(wx: number, wy: number, wz = 0): [number, number] | null {
+    const v = this.tmp.set(wx, wz, wy).project(this.cam);
+    if (v.z > 1 || v.z < -1) return null;
+    return [((v.x + 1) / 2) * this.cssW, ((1 - v.y) / 2) * this.cssH];
   }
 
   // ---------------------------------------------------------------- frame
@@ -469,12 +490,11 @@ export class Renderer {
     this.updateCamera();
     this.t += realDt;
     const o = this.options;
-    const s = this.cssScale();
 
     this.gridGroup.visible = o.grid;
     this.guideGroup.visible = o.guides;
     if (o.grid) this.updateDial(engine);
-    if (o.guides) this.updateGuides(engine, s);
+    if (o.guides) this.updateGuides(engine);
 
     this.updateHistory(engine);
     this.trails.visible = o.trails;
@@ -499,29 +519,30 @@ export class Renderer {
       const len = k % 15 === 0 ? 16 : k % 5 === 0 ? 9 : 4;
       const c = Math.cos(a);
       const sn = Math.sin(a);
-      p.set([c * dialR, sn * dialR, 0, c * (dialR + len), sn * (dialR + len), 0], k * 6);
+      p.set([c * dialR, 0, sn * dialR, c * (dialR + len), 0, sn * (dialR + len)], k * 6);
     }
     touch(this.dial, DIAL_TICKS * 2);
     const r = posArray(this.dialRing);
     for (let k = 0; k <= 128; k++) {
       const a = (k / 128) * Math.PI * 2;
       r[k * 3] = Math.cos(a) * dialR;
-      r[k * 3 + 1] = Math.sin(a) * dialR;
+      r[k * 3 + 2] = Math.sin(a) * dialR;
     }
     touch(this.dialRing, 129);
   }
 
-  private tracePath(engine: Engine, line: THREE.Line, offset: number, k = 1) {
+  private tracePath(engine: Engine, line: THREE.Line, offset: number, k = 1, h = 0) {
     const g = engine.geom;
     const p = posArray(line);
     for (let i = 0; i <= N; i++) {
       p[i * 3] = (g.x[i] + g.nx[i] * offset) * k;
-      p[i * 3 + 1] = (g.y[i] + g.ny[i] * offset) * k;
+      p[i * 3 + 1] = h;
+      p[i * 3 + 2] = (g.y[i] + g.ny[i] * offset) * k;
     }
     touch(line, N + 1);
   }
 
-  private updateGuides(engine: Engine, s: number) {
+  private updateGuides(engine: Engine) {
     const g = engine.geom;
 
     // rayos radiales (gradiente por vértice: crema en el centro → oro transparente)
@@ -530,7 +551,7 @@ export class Renderer {
     for (let k = 0; k < RAYS; k++) {
       const i = Math.floor((k / RAYS) * N);
       const flick = 0.75 + 0.25 * Math.sin(this.t * 1.7 + k * 2.3);
-      rp.set([g.x[i] * 0.04, g.y[i] * 0.04, 0, g.x[i] * flick, g.y[i] * flick, 0], k * 6);
+      rp.set([g.x[i] * 0.04, 0, g.y[i] * 0.04, g.x[i] * flick, 0, g.y[i] * flick], k * 6);
       rc.set([C_CREAM.r, C_CREAM.g, C_CREAM.b, 0.3, C_GOLD.r, C_GOLD.g, C_GOLD.b, 0.0], k * 8);
     }
     touch(this.rays, RAYS * 2, 'position', 'color');
@@ -539,6 +560,9 @@ export class Renderer {
     this.tracePath(engine, this.wallIn, -g.aperture);
     this.tracePath(engine, this.wallOut, g.aperture);
     this.tracePath(engine, this.path, 0);
+    // carriles superior/inferior: la guía es un tubo
+    this.tracePath(engine, this.railUp, 0, 1, g.aperture * 0.8);
+    this.tracePath(engine, this.railDown, 0, 1, -g.aperture * 0.8);
 
     // gaps RF pulsando con la onda
     const rf = 0.5 + 0.5 * Math.sin(engine.time * Math.PI * 2 * Math.min(g.f, 6) * 0.35 + g.phase);
@@ -548,39 +572,48 @@ export class Renderer {
     gaps.forEach((sPos, k) => {
       g.sample(sPos);
       const a = g.aperture * 1.6;
-      gp.set([g.sx - g.snx * a, g.sy - g.sny * a, 0, g.sx + g.snx * a, g.sy + g.sny * a, 0], k * 6);
+      gp.set([g.sx - g.snx * a, 0, g.sy - g.sny * a, g.sx + g.snx * a, 0, g.sy + g.sny * a], k * 6);
     });
     touch(this.gaps, gaps.length * 2);
 
     // cuadrupolos
     const qp = posArray(this.quads);
+    const pp = posArray(this.pillars);
+    const ph = g.aperture * 0.8;
     for (let k = 0; k < 12; k++) {
       g.sample(k / 12 + 1 / 24);
       qp[k * 3] = g.sx;
-      qp[k * 3 + 1] = g.sy;
+      qp[k * 3 + 1] = 0;
+      qp[k * 3 + 2] = g.sy;
+      pp.set([g.sx, -ph, g.sy, g.sx, ph, g.sy], k * 6);
     }
     touch(this.quads, 12);
+    touch(this.pillars, 24);
 
-    // línea de inyección discontinua (guiones de 6 px en pantalla)
+    // línea de inyección discontinua desde el inyector elevado
     g.sample(0);
-    const x0 = g.sx + g.snx * g.R * 1.05;
-    const y0 = g.sy + g.sny * g.R * 1.05;
-    const len = Math.hypot(g.sx - x0, g.sy - y0);
-    const dash = 6 / s;
-    const n = Math.min(MAX_DASHES, Math.floor(len / (dash * 2)));
+    const src = [g.sx + g.snx * g.R * 0.85, g.R * 0.4, g.sy + g.sny * g.R * 0.85];
+    const dst = [g.sx, 0, g.sy];
+    const n = 28;
     const ip = posArray(this.inject);
     for (let k = 0; k < n; k++) {
-      const a = (k * 2 * dash) / len;
-      const b = (k * 2 * dash + dash) / len;
-      ip.set([x0 + (g.sx - x0) * a, y0 + (g.sy - y0) * a, 0, x0 + (g.sx - x0) * b, y0 + (g.sy - y0) * b, 0], k * 6);
+      const a = k / n;
+      const b = (k + 0.5) / n;
+      ip.set(
+        [
+          src[0] + (dst[0] - src[0]) * a, src[1] + (dst[1] - src[1]) * a, src[2] + (dst[2] - src[2]) * a,
+          src[0] + (dst[0] - src[0]) * b, src[1] + (dst[1] - src[1]) * b, src[2] + (dst[2] - src[2]) * b,
+        ],
+        k * 6,
+      );
     }
     touch(this.inject, n * 2);
   }
 
   private updateHistory(engine: Engine) {
     const cap = engine.capacity;
-    const { x, y, state, gen } = engine;
-    const { hx, hy, lastGen } = this;
+    const { x, y, z, state, gen } = engine;
+    const { hx, hy, hz, lastGen } = this;
     const advanced = engine.time !== this.lastSimTime;
     this.lastSimTime = engine.time;
     if (advanced) this.head = (this.head + 1) % HIST;
@@ -592,10 +625,12 @@ export class Renderer {
         for (let k = 0; k < HIST; k++) {
           hx[k * cap + i] = x[i];
           hy[k * cap + i] = y[i];
+          hz[k * cap + i] = z[i];
         }
       } else if (advanced) {
         hx[h * cap + i] = x[i];
         hy[h * cap + i] = y[i];
+        hz[h * cap + i] = z[i];
       }
     }
     this.resetHistory = false;
@@ -613,7 +648,7 @@ export class Renderer {
 
   private updateTrails(engine: Engine) {
     const cap = engine.capacity;
-    const { hx, hy } = this;
+    const { hx, hy, hz } = this;
     const pos = posArray(this.trails);
     const col = (this.trails.geometry.getAttribute('color') as THREE.BufferAttribute).array as Float32Array;
     const h = this.head;
@@ -639,8 +674,8 @@ export class Renderer {
         const a0 = base * (1 - k / (HIST - 1));
         const a1 = base * (1 - (k + 1) / (HIST - 1));
         let p = v * 3;
-        pos[p] = ax; pos[p + 1] = ay; pos[p + 2] = 0;
-        pos[p + 3] = bx; pos[p + 4] = by; pos[p + 5] = 0;
+        pos[p] = ax; pos[p + 1] = hz[ia]; pos[p + 2] = ay;
+        pos[p + 3] = bx; pos[p + 4] = hz[ib]; pos[p + 5] = by;
         p = v * 4;
         col[p] = r / 255; col[p + 1] = g / 255; col[p + 2] = b / 255; col[p + 3] = a0;
         col[p + 4] = r / 255; col[p + 5] = g / 255; col[p + 6] = b / 255; col[p + 7] = a1;
@@ -665,19 +700,20 @@ export class Renderer {
       const grp = this.group(engine, i);
       const c = GROUP_COLORS[grp];
       pos[n * 3] = engine.x[i];
-      pos[n * 3 + 1] = engine.y[i];
-      pos[n * 3 + 2] = 0;
+      pos[n * 3 + 1] = engine.z[i];
+      pos[n * 3 + 2] = engine.y[i];
       col[n * 3] = c[0] / 255;
       col[n * 3 + 1] = c[1] / 255;
       col[n * 3 + 2] = c[2] / 255;
-      size[n] = 14 * GROUP_SIZE[grp] * density;
+      size[n] = 8 * GROUP_SIZE[grp] * density;
       shape[n] = GROUP_SHAPES[grp];
       alpha[n] = grp === G_FRAG || grp === G_DEFL ? Math.min(1, engine.life[i] * 1.2) : 1;
       n++;
     }
     touch(this.heads, n, 'position', 'aColor', 'aSize', 'aShape', 'aAlpha');
-    // tamaño en píxeles de framebuffer ∝ √(px por unidad de mundo)
-    this.headMat.uniforms.uScale.value = Math.sqrt(this.cssScale() * this.pixelRatio);
+    // tamaño en mundo → píxeles de framebuffer según la proyección
+    const fov = (this.cam.fov * Math.PI) / 180;
+    this.headMat.uniforms.uScale.value = (this.cssH * this.pixelRatio) / (2 * Math.tan(fov / 2));
     // ganancia por densidad: evita que miles de glows aditivos saturen a blanco
     this.headMat.uniforms.uGain.value = Math.min(1, Math.max(0.09, Math.sqrt(220 / Math.max(n, 1))));
   }
@@ -687,6 +723,15 @@ export class Renderer {
     const flash = engine.coreFlash;
     const r = 18 + pulse * 3 + Math.sqrt(flash) * 9;
     this.core.scale.set(r * 10, r * 10, 1);
+    this.core.quaternion.copy(this.cam.quaternion); // billboard
+    // columna de luz vertical sobre el núcleo
+    const bp = posArray(this.beam);
+    const bc = (this.beam.geometry.getAttribute('color') as THREE.BufferAttribute).array as Float32Array;
+    const bh = engine.geom.R * (0.5 + Math.min(flash, 3) * 0.25);
+    bp.set([0, -bh, 0, 0, 0, 0, 0, 0, 0, 0, bh, 0]);
+    const ba = 0.35 + Math.min(flash, 3) * 0.2;
+    bc.set([1, 0.8, 0.45, 0, 1, 0.95, 0.85, ba, 1, 0.95, 0.85, ba, 1, 0.8, 0.45, 0]);
+    touch(this.beam, 4, 'position', 'color');
     this.core.material.uniforms.uFlash.value = flash;
     const sm = this.shock.material as THREE.LineBasicMaterial;
     sm.opacity = flash > 0.05 ? Math.min(0.5, flash * 0.2) : 0;
@@ -706,12 +751,14 @@ export class Renderer {
     if (this.options.grid) {
       const dialR = Math.max(g.R * 1.55, 260) + 30;
       ctx.fillStyle = `rgba(${GOLD},0.35)`;
-      ctx.font = `${Math.max(8, Math.min(14, 10 * this.camera.zoom))}px ui-monospace, monospace`;
+      ctx.font = '10px ui-monospace, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       for (let k = 0; k < 12; k++) {
         const a = (k / 12) * Math.PI * 2;
-        const [sx, sy] = this.worldToScreen(Math.cos(a) * dialR, Math.sin(a) * dialR);
+        const sp = this.worldToScreen(Math.cos(a) * dialR, Math.sin(a) * dialR);
+        if (!sp) continue;
+        const [sx, sy] = sp;
         ctx.fillText(String(k * 30).padStart(3, '0'), sx, sy);
       }
     }
@@ -740,7 +787,9 @@ export class Renderer {
 
     ctx.textBaseline = 'middle';
     for (const it of items) {
-      const [sx, sy] = this.worldToScreen(it.x, it.y);
+      const sp = this.worldToScreen(it.x, it.y);
+      if (!sp) continue;
+      const [sx, sy] = sp;
       const lx = sx + 34 * it.dir;
       const ly = sy - 30;
       ctx.strokeStyle = `rgba(${GOLD},0.55)`;

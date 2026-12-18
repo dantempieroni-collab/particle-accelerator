@@ -1,6 +1,8 @@
 # Particle Accelerator · SIM-01
 
-Simulador interactivo de acelerador de partículas en el navegador, hecho con **React + TypeScript + Vite + three.js (WebGL)**.
+Simulador interactivo **3D** de acelerador de partículas en el navegador, hecho con **React + TypeScript + Vite + three.js (WebGL)**.
+
+El build genera **un único `dist/index.html`** con todo dentro (three.js incluido): se abre con doble clic, sin servidor ni instalación.
 Estética de consola técnica: fondo obsidiana, líneas doradas/ámbar, núcleo luminoso con bloom y telemetría en tiempo real.
 
 ![stack](https://img.shields.io/badge/React-19-d9a74a?style=flat-square) ![stack](https://img.shields.io/badge/TypeScript-strict-d9a74a?style=flat-square) ![stack](https://img.shields.io/badge/Vite-8-d9a74a?style=flat-square) ![stack](https://img.shields.io/badge/three.js-r187-d9a74a?style=flat-square)
@@ -24,7 +26,8 @@ Estética de consola técnica: fondo obsidiana, líneas doradas/ámbar, núcleo 
 - **Presets de campo:** Sincrotrón, Elíptico, Cavidad RF, Espiral y Lissajous.
 - **HUD de telemetría:** FPS, objetos, eventos/s, colisiones, impactos, pérdidas, energía media y máxima, y actualizaciones/s. También incluye histograma de energía, señal RF + corriente de haz, espectro (DFT), matriz de ocupación θ×r, barras de estado y pesos de cada modo geométrico.
 - **Etiquetas flotantes** `inject · focus · accel · impact · decay`, que se pueden activar u ocultar una a una.
-- **Control de tiempo y cámara:** pausa, cámara lenta, zoom con la rueda alrededor del cursor, pan arrastrando, seed reproducible, reset y limpiar.
+- **Escena 3D:** el anillo está en un plano horizontal; los objetos oscilan también en vertical (betatrón vertical), el inyector está elevado y los fragmentos salen en 3D. La guía se dibuja como un tubo (paredes, carriles superior/inferior y soportes en los cuadrupolos) y hay una columna de luz sobre el núcleo.
+- **Control de tiempo y cámara:** pausa, cámara lenta, cámara orbital (arrastrar para girar, clic derecho para desplazar, rueda para zoom, órbita automática con `O`), seed reproducible, reset y limpiar.
 - **Render WebGL con three.js:** todas las cabezas de partícula en un único `THREE.Points` con shader propio (glow + forma por tipo); estelas como `LineSegments` con alpha por vértice, construidas desde un ring buffer de posiciones en espacio de mundo (sobreviven al zoom y al pan); guías actualizadas cada frame desde la LUT de la geometría; bloom real con `UnrealBloomPass`; ganancia por densidad para que miles de objetos no saturen a blanco y **resolución dinámica** que baja la escala interna si el FPS cae de 40.
 
 ## Uso rápido
@@ -32,7 +35,7 @@ Estética de consola técnica: fondo obsidiana, líneas doradas/ámbar, núcleo 
 ```bash
 npm install
 npm run dev        # servidor de desarrollo → http://localhost:5173
-npm run build      # typecheck + build de producción en dist/
+npm run build      # typecheck + build: dist/index.html autocontenido (ábrelo con doble clic)
 npm run preview    # sirve dist/ localmente
 ```
 
@@ -48,7 +51,8 @@ Requiere Node.js ≥ 20.19 (recomendado 22).
 | `S` | alternar cámara lenta (×0.1) |
 | `C` | limpiar el acelerador |
 | `R` | reset reproducible con la seed |
-| `V` / doble clic | centrar cámara |
+| `V` / doble clic | volver a la vista inicial |
+| `O` | órbita automática de la cámara |
 | `L` | mostrar/ocultar todas las etiquetas |
 | `H` | ocultar el HUD |
 
@@ -62,9 +66,8 @@ src/
 │   ├── rng.ts           # PRNG mulberry32 + seed desde texto
 │   └── types.ts         # estados, parámetros y snapshot
 ├── render/              # renderer visual (three.js / WebGL)
-│   ├── renderer.ts      # escena, shaders de partículas y núcleo, estelas, guías,
+│   ├── renderer.ts      # escena 3D + OrbitControls, shaders de partículas y núcleo, estelas, guías,
 │   │                    # bloom (UnrealBloomPass) y overlay 2D de etiquetas
-│   └── camera.ts        # zoom/pan (alimenta la cámara ortográfica)
 ├── hud/                 # HUD y controles (React)
 │   ├── TopBar.tsx       # contadores en tiempo real
 │   ├── ControlPanel.tsx # R, f, A, φ, tiempo, seed, display, etiquetas
