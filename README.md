@@ -1,0 +1,104 @@
+# Particle Accelerator · SIM-01
+
+Simulador interactivo de acelerador de partículas en el navegador, hecho con **React + TypeScript + Vite + HTML5 Canvas**.
+Estética de consola técnica: fondo obsidiana, líneas doradas/ámbar, núcleo luminoso con bloom y telemetría en tiempo real.
+
+![stack](https://img.shields.io/badge/React-19-d9a74a?style=flat-square) ![stack](https://img.shields.io/badge/TypeScript-strict-d9a74a?style=flat-square) ![stack](https://img.shields.io/badge/Vite-8-d9a74a?style=flat-square)
+
+## Características
+
+- **Geometría acoplada a radio y frecuencia.** La guía del acelerador es una curva cerrada que mezcla cinco modos con pesos continuos según `f`:
+
+  | f (MHz) | régimen |
+  |---|---|
+  | ≈ 1 | anillo circular clásico |
+  | ≈ 3 | órbita elíptica (excentricidad creciente, rotada por la fase) |
+  | ≈ 5.5 | cavidad RF lobulada con onda estacionaria (3 → 6 lóbulos, con número de lóbulos continuo) |
+  | ≈ 8 | espiral de inyección (doble espiral cerrada) |
+  | ≈ 10.5 | patrón de interferencia / Lissajous (3:2 → 5:4) |
+
+  Los parámetros vivos persiguen al slider con un filtro exponencial y la curva se re-muestrea por longitud de arco en cada paso, así que los cambios de forma no producen saltos. El radio escala la geometría, la apertura de la guía y la energía máxima confinable.
+- **Física simplificada pero acoplada:** rigidez magnética (`Emax = |q|·R·k`), ganancia RF según amplitud, resonancia de cada tipo con `f` y ventanas de gap según la fase, velocidad relativista (`γ = 1 + E/m`), oscilación betatrón con ruido según la inestabilidad del régimen, choques por densidad de sector, extracción hacia el núcleo, impacto y fragmentación.
+- **Inyección masiva:** pool SoA con `TypedArray`s (16 384 slots, sin basura por frame), con ráfagas, modo lluvia continuo y pruebas de estrés de 500, 2 000 y 5 000 objetos.
+- **Presets de objetos:** electrones, protones, iones pesados, esferas metálicas, cubos/fragmentos, micro-sondas, neutros y enjambre mixto. Cada objeto tiene masa, carga, energía y estado (`inyectando`, `acelerando`, `impacto`, `colisionado`, `fragmentado`, `deflectado`).
+- **Presets de campo:** Sincrotrón, Elíptico, Cavidad RF, Espiral y Lissajous.
+- **HUD de telemetría:** FPS, objetos, eventos/s, colisiones, impactos, pérdidas, energía media y máxima, y actualizaciones/s. También incluye histograma de energía, señal RF + corriente de haz, espectro (DFT), matriz de ocupación θ×r, barras de estado y pesos de cada modo geométrico.
+- **Etiquetas flotantes** `inject · focus · accel · impact · decay`, que se pueden activar u ocultar una a una.
+- **Control de tiempo y cámara:** pausa, cámara lenta, zoom con la rueda alrededor del cursor, pan arrastrando, seed reproducible, reset y limpiar.
+- **Rendimiento:** LOD por lotes para las cabezas de partícula con mucha carga y **resolución dinámica** que baja la escala interna si el FPS cae de 40.
+
+## Uso rápido
+
+```bash
+npm install
+npm run dev        # servidor de desarrollo → http://localhost:5173
+npm run build      # typecheck + build de producción en dist/
+npm run preview    # sirve dist/ localmente
+```
+
+Requiere Node.js ≥ 20.19 (recomendado 22).
+
+### Atajos de teclado
+
+| tecla | acción |
+|---|---|
+| `Espacio` | pausa / reanudar |
+| `B` | disparar ráfaga |
+| `I` | inyección continua on/off |
+| `S` | alternar cámara lenta (×0.1) |
+| `C` | limpiar el acelerador |
+| `R` | reset reproducible con la seed |
+| `V` / doble clic | centrar cámara |
+| `L` | mostrar/ocultar todas las etiquetas |
+| `H` | ocultar el HUD |
+
+## Arquitectura
+
+```
+src/
+├── sim/                 # motor de simulación (TS puro, sin React ni DOM)
+│   ├── engine.ts        # pool SoA, paso fijo 1/120 s, estados, colisiones, telemetría
+│   ├── geometry.ts      # modos geométricos, pesos por frecuencia, LUT por longitud de arco
+│   ├── rng.ts           # PRNG mulberry32 + seed desde texto
+│   └── types.ts         # estados, parámetros y snapshot
+├── render/              # renderer visual (Canvas 2D)
+│   ├── renderer.ts      # guías, estelas, sprites, núcleo, bloom, etiquetas, LOD
+│   └── camera.ts        # zoom/pan
+├── hud/                 # HUD y controles (React)
+│   ├── TopBar.tsx       # contadores en tiempo real
+│   ├── ControlPanel.tsx # R, f, A, φ, tiempo, seed, display, etiquetas
+│   ├── InjectionPanel.tsx # presets de objetos, ráfagas, lluvia, estrés
+│   ├── TelemetryPanel.tsx # paneles de gráficos
+│   ├── charts.tsx       # histograma, señal, espectro, matriz, barras
+│   └── ui.tsx           # primitivas (Panel colapsable, Slider, Toggle…)
+├── presets/
+│   └── objects.ts       # tipos de objeto, mezcla del enjambre, presets de campo
+├── App.tsx              # cableado: loop rAF, input, atajos
+├── main.tsx
+└── styles.css
+```
+
+- El **motor** no conoce el DOM: se puede testear o mover a un Web Worker sin cambios.
+- El **renderer** sólo lee los arrays del motor; React no se re-renderiza a 60 fps. El HUD recibe un `Snapshot` agregado a ~10 Hz.
+- Cada aspecto se ajusta en un único sitio: las constantes físicas al inicio de `engine.ts`, los modos en `geometry.ts`, los objetos en `presets/objects.ts` y la paleta en `styles.css` y `renderer.ts`.
+
+## Publicar en GitHub Pages
+
+El repositorio incluye `.github/workflows/deploy.yml`, que compila y publica en cada push a `main`.
+
+```bash
+git init
+git add .
+git commit -m "Particle accelerator simulator"
+git branch -M main
+git remote add origin https://github.com/<tu-usuario>/<tu-repo>.git
+git push -u origin main
+```
+
+Después, en GitHub ve a **Settings → Pages → Build and deployment → Source: GitHub Actions**. Al terminar el workflow, la app queda en `https://<tu-usuario>.github.io/<tu-repo>/`.
+
+> `vite.config.ts` usa `base: './'` (rutas relativas), así que funciona con cualquier nombre de repositorio. Si necesitas una base absoluta: `BASE_PATH=/mi-repo/ npm run build`.
+
+## Licencia
+
+MIT
