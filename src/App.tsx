@@ -45,7 +45,12 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const [timeScale, setTimeScale] = useState(1);
   const [seedText, setSeedText] = useState(INITIAL_SEED);
-  const [options, setOptions] = useState<RenderOptions>(DEFAULT_RENDER_OPTIONS);
+  const [options, setOptions] = useState<RenderOptions>(() =>
+    // pantallas chicas (celular): sólo las etiquetas de los objetos, para no amontonar texto
+    typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) < 560
+      ? { ...DEFAULT_RENDER_OPTIONS, labels: { inject: false, focus: false, accel: false, impact: false, decay: false, objetos: true } }
+      : DEFAULT_RENDER_OPTIONS,
+  );
   const [preset, setPreset] = useState('proton');
   const [burstSize, setBurstSize] = useState<number>(200);
   const [rainOn, setRainOn] = useState(false);

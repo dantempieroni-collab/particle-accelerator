@@ -36,7 +36,7 @@
 import { Geometry, WORLD_PER_METER } from './geometry';
 import { RNG } from './rng';
 import { PState, TStatus, type FieldParams, type Snapshot, type TargetKindSummary, type Totals } from './types';
-import { MIXES, OBJECT_KINDS, kindByKey } from '../presets/objects';
+import { MIXES, OBJECT_KINDS, kindByKey, type Material } from '../presets/objects';
 
 export const CAPACITY = 16384;
 const FIXED_DT = 1 / 120;
@@ -61,6 +61,13 @@ const T_AMB = 20;
 const TBINS = 512;
 /** Potencia de ebullición por kg a partir de la cual la fruta revienta. */
 const BURST_W_PER_KG = 15000;
+/** 1 GeV/c en kg·m/s. */
+const KGMS_PER_GEV = 5.344e-19;
+/** Velocidad de salida del vapor (m/s): su retroceso empuja al objeto. */
+const V_VAPOR = 450;
+/** Aceleración diamagnética máxima del agua en el gradiente de un cuadrupolo (m/s²). */
+const DIA_ACC = 10;
+const V_MAX = 40;
 
 export class Engine {
   readonly capacity = CAPACITY;
@@ -116,6 +123,8 @@ export class Engine {
   /** 1 = pegado a un imán. */
   readonly stuck = new Uint8Array(CAPACITY);
   private readonly steamAcc = new Float32Array(CAPACITY);
+  /** Impulso recibido del haz en este paso (kg·m/s, a lo largo del haz). */
+  private readonly pStep = new Float32Array(CAPACITY);
   private readonly binHead = new Int32Array(TBINS);
   private readonly binNext = new Int32Array(CAPACITY);
   private targetCount = 0;
@@ -275,6 +284,7 @@ export class Engine {
         this.water[i] = mat.water;
         this.power[i] = 0;
         this.qStep[i] = 0;
+        this.pStep[i] = 0;
         this.tstatus[i] = TStatus.OK;
         this.stuck[i] = 0;
         this.steamAcc[i] = 0;
@@ -720,7 +730,8 @@ export class Engine {
       while (t >= 0) {
         let st = this.s[t];
         if (st < a) st += 1;
-        if (st > a && st <= b) {
+        // el slot pudo liberarse y reutilizarse durante este mismo paso
+        if (st > a && st <= b && this.state[t] === PState.TARGET) {
           // aceptancia geométrica: ¿el objeto tapa la posición transversal de la partícula?
           const half = (OBJECT_KINDS[this.kind[t]].modelSize ?? 12) * 0.45;
           if (Math.abs(this.off[i] - this.off[t]) < half && Math.abs(this.offZ[i] - this.offZ[t]) < half) {
@@ -743,6 +754,8 @@ export class Engine {
       // casi todas las secundarias; uno grueso las contiene (beam dump).
       const fdep = 0.08 + 0.85 * (1 - Math.exp(-areal / 2500));
       this.deposit(t, E * fdep * J_PER_GEV * N);
+      // la partícula absorbida le entrega todo su momento (p ≈ E/c)
+      this.pStep[t] += Math.sqrt(E * E + 2 * E * Math.max(this.m[i], 0)) * KGMS_PER_GEV * N;
       this.spawnSparks(t, 2 + ((this.rng.next() * 3) | 0), L, 1);
       this.totals.absorbed++;
       this.absorbBins[this.eventBinIdx]++;
@@ -755,6 +768,7 @@ export class Engine {
       const dE = Math.min(E * 0.5, 0.0002 * areal);
       this.E[i] = E - dE;
       this.deposit(t, dE * J_PER_GEV * N);
+      this.pStep[t] += dE * KGMS_PER_GEV * N;
       const kick = (6 * Math.sqrt(areal)) / Math.max(E, 0.3);
       this.offV[i] += this.rng.gauss() * kick;
       this.offZV[i] += this.rng.gauss() * kick;
@@ -832,6 +846,7 @@ export class Engine {
     this.spawnSparks(i, explode ? 26 : 0, this.geom.length, 0);
     this.E[i] = 0;
     this.spawnFragments(i, 10, 18, explode ? 260 : 150, false);
+    this.blast(i, explode ? 5e4 : 300 * this.massKg[i]);
     this.totals.destroyed++;
     this.kindDestroyed[this.kind[i]]++;
     this.addEvent();
@@ -848,6 +863,8 @@ export class Engine {
 
     // --- calor que entra: haz (acumulado en qStep) + cavidades RF
     let Qin = this.qStep[i];
+    const Qbeam = Qin;
+    let dmBoil = 0;
     this.qStep[i] = 0;
     const absorb = this.water[i] + (mat.conductive ? 0.6 : 0);
     if (absorb > 0 && g.A > 0.01) {
@@ -881,6 +898,7 @@ export class Engine {
     if (this.water[i] > 0.002 && T >= 100 && Q > 0) {
       // ebullición: el calor se va en evaporar agua (calor latente)
       const dm = Q / LATENT;
+      dmBoil = dm;
       this.water[i] = Math.max(0, this.water[i] - dm / m);
       const pPerKg = this.power[i] / m;
       if (st !== TStatus.CHARRED && st !== TStatus.MELTED) st = TStatus.BOILING;
@@ -914,29 +932,8 @@ export class Engine {
       this.spawnSteam(i, n, st === TStatus.CHARRED || mat.type === 'rubber');
     }
 
-    // --- imanes: lo ferromagnético es arrastrado al cuadrupolo más cercano
-    if (!this.stuck[i] && mat.ferro >= 0.1 && m < 20000) {
-      const sq = Math.round((s - 1 / 24) * 12) / 12 + 1 / 24;
-      let d = sq + (((i % 7) - 3) * (kd.modelSize ?? 12) * 0.55) / L - s;
-      d -= Math.round(d);
-      const dist = d * L;
-      if (Math.abs(dist) < 1.5) {
-        this.stuck[i] = 1;
-        // varios objetos pegados al mismo imán se reparten a lo largo de él
-        const jit = (((i % 7) - 3) * (kd.modelSize ?? 12) * 0.55) / L;
-        const sj = sq + jit;
-        this.s[i] = sj - Math.floor(sj);
-        this.vx[i] = 0;
-      } else {
-        const acc = (60 + 900 * mat.ferro) / (1 + m / 3000);
-        let v = this.vx[i] + Math.sign(dist) * acc * dt;
-        v *= Math.exp(-dt * 0.8);
-        if (Math.abs(v * dt) > Math.abs(dist)) v = dist / dt;
-        this.vx[i] = v;
-        this.s[i] = s + (v * dt) / L;
-        this.s[i] -= Math.floor(this.s[i]);
-      }
-    }
+    // --- dinámica a lo largo del tubo (vx = velocidad en m/s)
+    this.moveTarget(i, dt, L, mat, st, Qbeam, Qin, dmBoil);
 
     // --- posición: lo fundido escurre hasta el fondo del tubo
     if (st === TStatus.MELTED) this.offZ[i] += (-g.aperture * 0.75 - this.offZ[i]) * Math.min(1, dt * 1.5);
@@ -944,6 +941,154 @@ export class Engine {
     this.x[i] = g.sx + g.snx * this.off[i];
     this.y[i] = g.sy + g.sny * this.off[i];
     this.z[i] = this.offZ[i];
+  }
+
+  /**
+   * Fuerzas reales sobre un objeto neutro dentro del acelerador:
+   *  · Imanes: lo ferromagnético (hierro, acero) es atraído con fuerza al
+   *    cuadrupolo más cercano y se queda pegado. Lo diamagnético (agua,
+   *    madera, plástico) es repelido del gradiente de campo — el mismo efecto
+   *    que hace levitar una rana a 16 T — y se desliza hasta la zona sin
+   *    campo entre dos imanes.
+   *  · Haz: cada partícula absorbida le cede su momento (≈ E/c). Sólo se nota
+   *    con intensidades altas.
+   *  · Retroceso del vapor: lo que hierve o se desgasifica expulsa gas a
+   *    ≈ 450 m/s; la cara que mira al haz hierve más, así que lo empuja
+   *    hacia delante, como un pequeño cohete.
+   *  · Explosiones: la onda y los fragmentos empujan a los vecinos.
+   *  · Choques entre objetos (con su masa) y rozamiento con el soporte (μ ≈ 0,25).
+   */
+  private moveTarget(i: number, dt: number, L: number, mat: Material, st: number, Qbeam: number, Qin: number, dmBoil: number) {
+    const kd = OBJECT_KINDS[this.kind[i]];
+    const g = this.geom;
+    const m = this.massKg[i];
+    const s = this.s[i];
+    const pBeam = this.pStep[i];
+    this.pStep[i] = 0;
+    const size = kd.modelSize ?? 12;
+    if (st === TStatus.MELTED) {
+      // un charco fundido se pega al fondo del tubo
+      this.vx[i] *= Math.exp(-dt * 6);
+    }
+    if (this.stuck[i]) {
+      // pegado al imán: sólo lo despega un golpe muy fuerte
+      if (Math.abs(this.vx[i]) > 15) this.stuck[i] = 0;
+      else {
+        this.vx[i] = 0;
+        return;
+      }
+    }
+    let v = this.vx[i];
+    const W = WORLD_PER_METER;
+
+    // imán más cercano
+    const sq = Math.round((s - 1 / 24) * 12) / 12 + 1 / 24;
+    if (mat.ferro >= 0.1 && m < 20000) {
+      let d = sq + (((i % 7) - 3) * size * 0.55) / L - s;
+      d -= Math.round(d);
+      const dist = d * L; // mundo
+      if (Math.abs(dist) < 1.5 && Math.abs(v) < 20) {
+        this.stuck[i] = 1;
+        this.s[i] = s + d - Math.floor(s + d);
+        this.vx[i] = 0;
+        return;
+      }
+      const acc = (25 + 360 * mat.ferro) / (1 + m / 3000); // m/s²
+      v += Math.sign(dist) * acc * dt;
+      if (Math.abs(v * W * dt) > Math.abs(dist)) v = dist / (W * dt);
+    } else {
+      // diamagnetismo: empuje hacia fuera del campo, ∝ −∇B²
+      const chi =
+        mat.type === 'fruit' || mat.type === 'organic'
+          ? mat.water + (1 - mat.water) * 0.7
+          : mat.type === 'rubber'
+            ? 0.9
+            : mat.type === 'rock' || mat.type === 'concrete'
+              ? 0.25
+              : mat.type === 'metal'
+                ? -0.15 // aluminio: paramagnético débil, atraído
+                : 0.3;
+      let d = s - sq;
+      d -= Math.round(d);
+      const u = (d * L) / (g.aperture * 2.5);
+      const f = u * Math.exp(0.5 - u * u) * Math.SQRT2; // máx. 1 en el borde del imán
+      v += DIA_ACC * chi * f * dt;
+    }
+
+    // impulso del haz y retroceso del vapor
+    v += pBeam / m;
+    if (dmBoil > 0) {
+      const beamFrac = Qin > 0 ? Qbeam / Qin : 0;
+      const side = ((i * 2654435761) >>> 0) % 2 ? 1 : -1;
+      v += ((dmBoil * V_VAPOR) / m) * (beamFrac + (1 - beamFrac) * 0.3 * side);
+    }
+
+    // rozamiento con el soporte (μ ≈ 0,25)
+    const fr = 2.5 * dt;
+    v = Math.abs(v) <= fr ? 0 : v - Math.sign(v) * fr;
+    v = Math.max(-V_MAX, Math.min(V_MAX, v));
+
+    // choques con otros objetos a lo largo del tubo
+    if (v !== 0) v = this.collideTargets(i, v, s, L, size, m);
+
+    this.vx[i] = v;
+    if (v !== 0) {
+      const ns = s + (v * W * dt) / L;
+      this.s[i] = ns - Math.floor(ns);
+    }
+  }
+
+  /** Choque 1D (inelástico, e = 0,3) contra el primer objeto que tenga delante. */
+  private collideTargets(i: number, v: number, s: number, L: number, size: number, m: number): number {
+    const span = Math.ceil(((size * 0.5 + 20) / L) * TBINS);
+    const b0 = Math.floor(s * TBINS);
+    const dir = Math.sign(v);
+    for (let k = 0; k <= span; k++) {
+      const bb = (((b0 + dir * k) % TBINS) + TBINS) % TBINS;
+      let j = this.binHead[bb];
+      while (j >= 0) {
+        if (j !== i && this.state[j] === PState.TARGET) {
+          let d = this.s[j] - s;
+          d -= Math.round(d);
+          const gap = d * L * dir;
+          const reach = (size + (OBJECT_KINDS[this.kind[j]].modelSize ?? 12)) * 0.42;
+          if (gap > 0 && gap < reach) {
+            const vj = this.vx[j];
+            if ((v - vj) * dir > 0) {
+              const mj = this.stuck[j] ? 1e9 : this.massKg[j];
+              const e = 0.3;
+              const vcm = (m * v + mj * vj) / (m + mj);
+              const nv = vcm - e * (v - vcm);
+              if (!this.stuck[j]) this.vx[j] = vcm - e * (vj - vcm);
+              return nv;
+            }
+          }
+        }
+        j = this.binNext[j];
+      }
+    }
+    return v;
+  }
+
+  /** Onda expansiva: empuja a los objetos cercanos, más cuanto más ligeros y cerca. */
+  private blast(i: number, energyJ: number) {
+    const L = this.geom.length;
+    const s = this.s[i];
+    const R = 90; // mundo
+    const m0 = Math.max(this.massKg[i], 0.05);
+    const J0 = Math.sqrt(2 * energyJ * m0);
+    for (let j = 0; j < CAPACITY; j++) {
+      if (j === i || this.state[j] !== PState.TARGET) continue;
+      let d = this.s[j] - s;
+      d -= Math.round(d);
+      const dist = Math.abs(d * L);
+      if (dist > R) continue;
+      const sz = OBJECT_KINDS[this.kind[j]].modelSize ?? 12;
+      const frac = Math.min(0.5, (sz * sz) / (8 * Math.max(dist, sz * 0.5) ** 2));
+      const dv = (J0 * frac) / this.massKg[j];
+      this.vx[j] = Math.max(-V_MAX, Math.min(V_MAX, this.vx[j] + Math.sign(d || 1) * dv));
+      if (dv > 15) this.stuck[j] = 0;
+    }
   }
 
   /** Protección de máquina: demasiadas partículas perdidas contra objetos → beam dump. */
@@ -961,7 +1106,7 @@ export class Engine {
     }
   }
 
-  private targetSummary(): { targets: TargetKindSummary[]; depositW: number; absorbRate: number } {
+  private targetSummary(): { targets: TargetKindSummary[]; depositW: number; absorbRate: number; moving: number } {
     const nk = OBJECT_KINDS.length;
     const cnt = new Int32Array(nk);
     const sumT = new Float64Array(nk);
@@ -970,8 +1115,10 @@ export class Engine {
     const pw = new Float64Array(nk);
     const stc = new Int32Array(nk * 8);
     let depositW = 0;
+    let moving = 0;
     for (let i = 0; i < CAPACITY; i++) {
       if (this.state[i] !== PState.TARGET) continue;
+      if (Math.abs(this.vx[i]) > 0.3) moving++;
       const k = this.kind[i];
       cnt[k]++;
       sumT[k] += this.temp[i];
@@ -1010,7 +1157,7 @@ export class Engine {
     }
     let abs = 0;
     for (let k = 0; k < this.absorbBins.length; k++) if (k !== this.eventBinIdx) abs += this.absorbBins[k];
-    return { targets, depositW, absorbRate: (abs / (this.absorbBins.length - 1)) * 10 };
+    return { targets, depositW, absorbRate: (abs / (this.absorbBins.length - 1)) * 10, moving };
   }
 
   /** Posiciones s (0..1) de los gaps RF, para el renderer y las etiquetas. */

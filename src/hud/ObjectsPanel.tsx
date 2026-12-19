@@ -58,6 +58,7 @@ export function ObjectsPanel(p: Props) {
           <Stat label="absorbidas/s" value={fmt(Math.round(s?.absorbRate ?? 0))} />
           <Stat label="absorbidas" value={fmt(s?.totals.absorbed ?? 0)} />
           <Stat label="destruidos" value={fmt(s?.totals.destroyed ?? 0)} />
+          <Stat label="en movimiento" value={fmt(s?.moving ?? 0)} />
           {p.protection && <Stat label="beam dumps" value={fmt(s?.totals.dumps ?? 0)} />}
         </div>
       </Section>
@@ -65,8 +66,9 @@ export function ObjectsPanel(p: Props) {
       <Section label="Objetos en el tubo" right={<span className="dim">{targets.reduce((a, t) => a + t.count, 0)} blancos</span>}>
         {targets.length === 0 ? (
           <div className="hint">
-            Inyecta objetos cotidianos. No tienen carga, así que no se aceleran: se quedan quietos dentro del tubo y es el haz el
-            que choca contra ellos. Lo que pasa depende de su masa, espesor y material.
+            Inyecta objetos cotidianos. No tienen carga, así que el acelerador no los hace orbitar: es el haz el que choca contra
+            ellos. Los mueven fuerzas reales: los imanes (atraen el hierro y repelen el agua), el empuje del haz, el chorro de vapor
+            cuando hierven y las explosiones de sus vecinos.
           </div>
         ) : (
           <div className="obj-table">

@@ -766,7 +766,7 @@ export class Renderer {
     for (let i = 0; i < cap; i++) {
       if (!this.visible(engine, i)) continue;
       const st = engine.state[i];
-      if (st === PState.STEAM || st === PState.TARGET) continue;
+      if (st === PState.STEAM || (st === PState.TARGET && Math.abs(engine.vx[i]) < 0.5)) continue;
       const grp = this.group(engine, i);
       const [r, g, b] = grp === G_FRAG ? FRAG_COLORS[engine.kind[i]] : GROUP_COLORS[grp];
       let base = (grp === G_FRAG ? 0.6 : grp === G_SPARK ? 0.9 : 0.45) * fadeK;
@@ -997,7 +997,8 @@ export class Renderer {
     const MAX = this.cssW < 600 ? 6 : 12;
     const best: number[] = [];
     const { state, temp, power } = engine;
-    const score = (i: number) => temp[i] + power[i] * 1e-3;
+    const vx = engine.vx;
+    const score = (i: number) => temp[i] + power[i] * 1e-3 + Math.abs(vx[i]) * 20;
     for (let i = 0; i < engine.capacity; i++) {
       if (state[i] !== PState.TARGET) continue;
       const sc = score(i);
@@ -1023,7 +1024,8 @@ export class Renderer {
       const T = temp[i];
       const ts = engine.tstatus[i];
       const label = `${kd.short} ${T < 1000 ? T.toFixed(0) : (T / 1000).toFixed(2) + 'k'} °C`;
-      const sub = `${TSTATUS_LABELS[ts]}${engine.stuck[i] ? ' · 🧲 pegado al imán' : ''}`;
+      const sp2 = Math.abs(vx[i]);
+      const sub = `${TSTATUS_LABELS[ts]}${engine.stuck[i] ? ' · 🧲 pegado al imán' : ''}${sp2 > 0.3 ? ` · ${sp2.toFixed(sp2 < 10 ? 1 : 0)} m/s` : ''}`;
       const hot = T > 100 || ts === TStatus.MELTED || ts === TStatus.CHARRED;
       ctx.strokeStyle = `rgba(${GOLD},0.45)`;
       ctx.lineWidth = 1;

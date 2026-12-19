@@ -113,5 +113,7 @@ export interface Snapshot {
   depositW: number;
   /** Partículas absorbidas por segundo. */
   absorbRate: number;
+  /** Objetos que se están desplazando por el tubo. */
+  moving: number;
   beamN: number;
 }
