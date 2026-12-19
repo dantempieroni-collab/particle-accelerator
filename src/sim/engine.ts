@@ -15,10 +15,27 @@
  *     inestabilidad del régimen geométrico (Lissajous ≫ anillo).
  *   · Choques dentro del anillo proporcionales a la densidad por sector.
  *   · Extracción hacia el núcleo cuando E ≈ Emax → impacto → fragmentos.
+ *
+ * Objetos macroscópicos (manzanas, edificios…): son eléctricamente neutros,
+ * así que el acelerador NO los acelera ni los curva. Se quedan quietos dentro
+ * del tubo, en la línea del haz, y es el haz el que choca contra ellos:
+ *   · Cada partícula que los cruza interactúa con probabilidad
+ *     1 − exp(−t/λ), t = espesor másico (kg/m²), λ ≈ 830 kg/m² (longitud de
+ *     interacción nuclear). Si interactúa se absorbe y genera una lluvia de
+ *     secundarias que deposita una fracción de su energía; si no, pierde
+ *     ≈ 2 MeV por g/cm² por ionización y sufre dispersión múltiple.
+ *   · Cada macro-partícula representa `beamN` partículas reales: la energía
+ *     depositada (J) calienta el objeto según su masa y calor específico.
+ *   · Termodinámica: calor sensible, ebullición del agua (calor latente),
+ *     radiación térmica, y el desenlace según el material: la fruta revienta
+ *     si hierve deprisa, la madera se carboniza (en vacío no hay llama), los
+ *     metales se funden, una batería Li-ion entra en fuga térmica.
+ *   · Las cavidades RF calientan como un microondas lo que tiene agua o
+ *     conduce; los imanes arrastran lo ferromagnético hasta pegarlo.
  */
 import { Geometry, WORLD_PER_METER } from './geometry';
 import { RNG } from './rng';
-import { PState, type FieldParams, type Snapshot, type Totals } from './types';
+import { PState, TStatus, type FieldParams, type Snapshot, type TargetKindSummary, type Totals } from './types';
 import { MIXES, OBJECT_KINDS, kindByKey } from '../presets/objects';
 
 export const CAPACITY = 16384;
@@ -35,6 +52,15 @@ const HIST_BINS = 40;
 const MATRIX_COLS = 24;
 const MATRIX_ROWS = 8;
 const CURRENT_LEN = 128;
+/** Longitud de interacción nuclear (kg/m²) — ≈ 83 g/cm² para materia común. */
+const LAMBDA_I = 830;
+const J_PER_GEV = 1.602e-10;
+const LATENT = 2.26e6; // J/kg, vaporización del agua
+const SIGMA_SB = 5.67e-8;
+const T_AMB = 20;
+const TBINS = 512;
+/** Potencia de ebullición por kg a partir de la cual la fruta revienta. */
+const BURST_W_PER_KG = 15000;
 
 export class Engine {
   readonly capacity = CAPACITY;
@@ -75,12 +101,38 @@ export class Engine {
   /** Generación de cada slot: cambia al reutilizarlo (el renderer reinicia su estela). */
   readonly gen = new Uint32Array(CAPACITY);
 
+  // ---- blancos (objetos macroscópicos) ----
+  /** Temperatura en °C. */
+  readonly temp = new Float32Array(CAPACITY);
+  /** Agua restante, fracción de la masa. */
+  readonly water = new Float32Array(CAPACITY);
+  /** Masa real en kg (con variación por ejemplar). */
+  readonly massKg = new Float32Array(CAPACITY);
+  /** Potencia depositada suavizada (W). */
+  readonly power = new Float32Array(CAPACITY);
+  /** Energía depositada en este paso (J), se vacía cada paso. */
+  private readonly qStep = new Float32Array(CAPACITY);
+  readonly tstatus = new Uint8Array(CAPACITY);
+  /** 1 = pegado a un imán. */
+  readonly stuck = new Uint8Array(CAPACITY);
+  private readonly steamAcc = new Float32Array(CAPACITY);
+  private readonly binHead = new Int32Array(TBINS);
+  private readonly binNext = new Int32Array(CAPACITY);
+  private targetCount = 0;
+  /** Partículas reales que representa cada macro-partícula del haz. */
+  beamN = 1e14;
+  /** Protección de máquina: si el haz pierde mucho contra objetos, se descarga. */
+  protection = false;
+  private readonly absorbBins = new Float32Array(10);
+  private readonly kindEnergy = new Float64Array(OBJECT_KINDS.length);
+  private readonly kindDestroyed = new Uint32Array(OBJECT_KINDS.length);
+
   private readonly free = new Int32Array(CAPACITY);
   private freeTop = 0;
   alive = 0;
 
   // ---- telemetría ----
-  totals: Totals = { injected: 0, collisions: 0, impacts: 0, lost: 0, fragments: 0 };
+  totals: Totals = { injected: 0, collisions: 0, impacts: 0, lost: 0, fragments: 0, absorbed: 0, dumps: 0, destroyed: 0 };
   /** Energía depositada recientemente en el núcleo (decae; la usa el renderer). */
   coreFlash = 0;
   private readonly sectorCount = new Uint16Array(SECTORS);
@@ -146,7 +198,11 @@ export class Engine {
     this.time = 0;
     this.accumulator = 0;
     this.rainAcc = 0;
-    this.totals = { injected: 0, collisions: 0, impacts: 0, lost: 0, fragments: 0 };
+    this.totals = { injected: 0, collisions: 0, impacts: 0, lost: 0, fragments: 0, absorbed: 0, dumps: 0, destroyed: 0 };
+    this.absorbBins.fill(0);
+    this.kindEnergy.fill(0);
+    this.kindDestroyed.fill(0);
+    this.lastDumpTime = -1;
     this.eventBins.fill(0);
     this.current.fill(0);
     this.geom.snap(this.target);
@@ -201,7 +257,28 @@ export class Engine {
       this.offV[i] = rng.gauss() * 4;
       this.offZ[i] = rng.gauss() * g.aperture * 0.12;
       this.offZV[i] = rng.gauss() * 3;
+      if (kd.mat) {
+        this.off[i] = rng.gauss() * g.aperture * 0.05;
+        this.offZ[i] = rng.gauss() * g.aperture * 0.05;
+        this.offV[i] = this.offZV[i] = 0;
+      }
       this.injS[i] = rng.range(-0.012, 0.012);
+      const mat = kd.mat;
+      if (mat) {
+        // objeto macroscópico: neutro, no se acelera; se coloca en la línea
+        // del haz en un punto al azar del anillo y queda ahí como blanco
+        this.q[i] = 0;
+        this.E[i] = 0;
+        this.injS[i] = rng.range(0.03, 0.97);
+        this.massKg[i] = mat.massKg * rng.range(0.85, 1.15);
+        this.temp[i] = T_AMB;
+        this.water[i] = mat.water;
+        this.power[i] = 0;
+        this.qStep[i] = 0;
+        this.tstatus[i] = TStatus.OK;
+        this.stuck[i] = 0;
+        this.steamAcc[i] = 0;
+      }
       // fuente del inyector: fuera de la guía, detrás del punto de inyección
       g.sample(this.injS[i]);
       const dist = g.R * rng.range(0.75, 1.0);
@@ -311,6 +388,8 @@ export class Engine {
     }
 
     const L = g.length;
+    this.buildTargetBins();
+    this.updateGapCache();
     const ap = g.aperture;
     const A = g.A;
     const f = g.f;
@@ -348,8 +427,9 @@ export class Engine {
           this.y[i] = this.sy[i] + (ty - this.sy[i]) * e + g.snx * bend * (1 - e);
           this.z[i] = this.sz[i] + (this.offZ[i] - this.sz[i]) * e;
           if (k >= 1) {
-            state[i] = PState.ACCEL;
+            state[i] = OBJECT_KINDS[this.kind[i]].mat ? PState.TARGET : PState.ACCEL;
             s[i] = this.injS[i] - Math.floor(this.injS[i]);
+            this.vx[i] = 0;
           }
           break;
         }
@@ -362,8 +442,11 @@ export class Engine {
           let E = this.E[i];
           const gamma = 1 + E / m;
           const beta = Math.max(Math.sqrt(1 - 1 / (gamma * gamma)), 0.06);
+          const s0 = s[i];
           s[i] += (beta * C_WORLD * dt) / L;
           if (s[i] >= 1) s[i] -= 1;
+          if (this.targetCount > 0 && this.beamHits(i, s0, s[i], L)) break;
+          E = this.E[i];
 
           const emax = Math.max(absq, 0.05) * emaxUnit;
           if (absq > 0) {
@@ -461,12 +544,30 @@ export class Engine {
           break;
         }
 
+        case PState.TARGET: {
+          this.updateTarget(i, dt, L);
+          break;
+        }
+
+        case PState.STEAM: {
+          this.x[i] += this.vx[i] * dt;
+          this.y[i] += this.vy[i] * dt;
+          this.z[i] += this.vz[i] * dt;
+          this.vz[i] += 18 * dt;
+          this.vx[i] *= drag;
+          this.vy[i] *= drag;
+          this.life[i] -= dt;
+          if (this.life[i] <= 0) this.kill(i);
+          break;
+        }
+
+        case PState.SPARK:
         case PState.FRAGMENT:
         case PState.DEFLECTED: {
           this.x[i] += this.vx[i] * dt;
           this.y[i] += this.vy[i] * dt;
           this.z[i] += this.vz[i] * dt;
-          if (st === PState.FRAGMENT) {
+          if (st === PState.FRAGMENT || st === PState.SPARK) {
             this.vx[i] *= drag;
             this.vy[i] *= drag;
             this.vz[i] *= drag;
@@ -487,6 +588,8 @@ export class Engine {
       this.eventBinT -= 0.1;
       this.eventBinIdx = (this.eventBinIdx + 1) % this.eventBins.length;
       this.eventBins[this.eventBinIdx] = 0;
+      this.absorbBins[this.eventBinIdx] = 0;
+      if (this.protection) this.checkProtection();
     }
     this.currentT += dt;
     if (this.currentT >= 1 / 30) {
@@ -501,7 +604,7 @@ export class Engine {
   // -------------------------------------------------------------- snapshot
   snapshot(): Snapshot {
     const g = this.geom;
-    const byState = [0, 0, 0, 0, 0, 0, 0];
+    const byState = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     const emaxRef = this.emaxFor(1);
     const histMax = emaxRef * 2.5;
     const hist = new Float32Array(HIST_BINS);
@@ -570,7 +673,344 @@ export class Engine {
       aperture: g.aperture / WORLD_PER_METER,
       instability: g.instability,
       meanBeta: nAcc ? sumBeta / nAcc : 0,
+      ...this.targetSummary(),
+      beamN: this.beamN,
     };
+  }
+
+  // ------------------------------------------------------------- blancos
+  private readonly gapCache = [0, 0, 0, 0];
+  private fxBudget = 0;
+  /** Tiempo de simulación del último beam dump (para el aviso del HUD). */
+  lastDumpTime = -1;
+
+  private updateGapCache() {
+    const gp = this.gapPositions();
+    for (let k = 0; k < GAPS; k++) this.gapCache[k] = gp[k];
+    // límite de partículas visuales (vapor/chispas) por paso
+    this.fxBudget = this.alive < CAPACITY * 0.85 ? 40 : 0;
+  }
+
+  /** Indexa los blancos por posición s (lista enlazada por bin). */
+  private buildTargetBins() {
+    this.binHead.fill(-1);
+    let n = 0;
+    const { state, s } = this;
+    for (let i = 0; i < CAPACITY; i++) {
+      if (state[i] !== PState.TARGET) continue;
+      const b = ((s[i] - Math.floor(s[i])) * TBINS) | 0;
+      this.binNext[i] = this.binHead[b];
+      this.binHead[b] = i;
+      n++;
+    }
+    this.targetCount = n;
+  }
+
+  /**
+   * La partícula i avanzó de s0 a s1: ¿cruzó algún blanco? Devuelve true si
+   * quedó absorbida.
+   */
+  private beamHits(i: number, s0: number, s1: number, L: number): boolean {
+    const a = s0;
+    const b = s1 < s0 ? s1 + 1 : s1;
+    const b0 = Math.floor(a * TBINS);
+    const b1 = Math.floor(b * TBINS);
+    for (let bb = b0; bb <= b1; bb++) {
+      let t = this.binHead[bb % TBINS];
+      while (t >= 0) {
+        let st = this.s[t];
+        if (st < a) st += 1;
+        if (st > a && st <= b) {
+          // aceptancia geométrica: ¿el objeto tapa la posición transversal de la partícula?
+          const half = (OBJECT_KINDS[this.kind[t]].modelSize ?? 12) * 0.45;
+          if (Math.abs(this.off[i] - this.off[t]) < half && Math.abs(this.offZ[i] - this.offZ[t]) < half) {
+            if (this.hitTarget(i, t, L)) return true;
+          }
+        }
+        t = this.binNext[t];
+      }
+    }
+    return false;
+  }
+
+  private hitTarget(i: number, t: number, L: number): boolean {
+    const mat = OBJECT_KINDS[this.kind[t]].mat!;
+    const areal = this.tstatus[t] === TStatus.MELTED ? mat.areal * 0.7 : mat.areal;
+    const E = this.E[i];
+    const N = this.beamN;
+    if (this.rng.next() < 1 - Math.exp(-areal / LAMBDA_I)) {
+      // interacción nuclear → lluvia hadrónica. Un blanco fino deja escapar
+      // casi todas las secundarias; uno grueso las contiene (beam dump).
+      const fdep = 0.08 + 0.85 * (1 - Math.exp(-areal / 2500));
+      this.deposit(t, E * fdep * J_PER_GEV * N);
+      this.spawnSparks(t, 2 + ((this.rng.next() * 3) | 0), L, 1);
+      this.totals.absorbed++;
+      this.absorbBins[this.eventBinIdx]++;
+      this.addEvent();
+      this.kill(i);
+      return true;
+    }
+    if (this.q[i] !== 0) {
+      // ionización (≈ 2 MeV por g/cm²) + dispersión múltiple de Coulomb
+      const dE = Math.min(E * 0.5, 0.0002 * areal);
+      this.E[i] = E - dE;
+      this.deposit(t, dE * J_PER_GEV * N);
+      const kick = (6 * Math.sqrt(areal)) / Math.max(E, 0.3);
+      this.offV[i] += this.rng.gauss() * kick;
+      this.offZV[i] += this.rng.gauss() * kick;
+    }
+    return false;
+  }
+
+  private deposit(t: number, J: number) {
+    this.qStep[t] += J;
+    this.kindEnergy[this.kind[t]] += J;
+  }
+
+  /** Chispas (secundarias) que salen del blanco t, sobre todo hacia delante. */
+  private spawnSparks(t: number, n: number, L: number, fwd: number) {
+    if (this.fxBudget <= 0) return;
+    const g = this.geom;
+    const rng = this.rng;
+    g.sample(this.s[t]);
+    const tx = -g.sny;
+    const ty = g.snx;
+    for (let k = 0; k < n && this.fxBudget > 0; k++) {
+      const j = this.alloc();
+      if (j < 0) return;
+      this.fxBudget--;
+      this.kind[j] = this.kind[t];
+      this.state[j] = PState.SPARK;
+      this.q[j] = 0;
+      this.E[j] = 0;
+      const sp = rng.range(120, 360);
+      const a = rng.gauss() * 0.7;
+      const ca = Math.cos(a) * fwd;
+      const sa = Math.sin(a);
+      this.vx[j] = (tx * ca + g.snx * sa) * sp;
+      this.vy[j] = (ty * ca + g.sny * sa) * sp;
+      this.vz[j] = rng.gauss() * sp * 0.35;
+      this.x[j] = this.px[j] = this.x[t];
+      this.y[j] = this.py[j] = this.y[t];
+      this.z[j] = this.z[t];
+      this.age[j] = 0;
+      this.life[j] = rng.range(0.2, 0.55);
+    }
+    void L;
+  }
+
+  private spawnSteam(t: number, n: number, smoke: boolean) {
+    const rng = this.rng;
+    const size = OBJECT_KINDS[this.kind[t]].modelSize ?? 12;
+    for (let k = 0; k < n && this.fxBudget > 0; k++) {
+      const j = this.alloc();
+      if (j < 0) return;
+      this.fxBudget--;
+      this.kind[j] = this.kind[t];
+      this.state[j] = PState.STEAM;
+      // m < 0 marca humo (oscuro) en lugar de vapor (blanco)
+      this.m[j] = smoke ? -1 : 1;
+      this.q[j] = 0;
+      this.E[j] = 0;
+      this.vx[j] = rng.gauss() * 14;
+      this.vy[j] = rng.gauss() * 14;
+      this.vz[j] = rng.range(10, 30);
+      this.x[j] = this.px[j] = this.x[t] + rng.gauss() * size * 0.2;
+      this.y[j] = this.py[j] = this.y[t] + rng.gauss() * size * 0.2;
+      this.z[j] = this.z[t] + size * 0.3;
+      this.age[j] = 0;
+      this.life[j] = rng.range(0.8, 1.8);
+    }
+  }
+
+  /** Destrucción violenta (fruta que revienta, batería que explota). */
+  private destroyTarget(i: number, status: number) {
+    this.tstatus[i] = status;
+    const explode = status === TStatus.EXPLODED;
+    this.fxBudget += 40;
+    this.spawnSteam(i, explode ? 10 : 18, explode);
+    this.spawnSparks(i, explode ? 26 : 0, this.geom.length, 0);
+    this.E[i] = 0;
+    this.spawnFragments(i, 10, 18, explode ? 260 : 150, false);
+    this.totals.destroyed++;
+    this.kindDestroyed[this.kind[i]]++;
+    this.addEvent();
+    this.kill(i);
+  }
+
+  private updateTarget(i: number, dt: number, L: number) {
+    const kd = OBJECT_KINDS[this.kind[i]];
+    const mat = kd.mat!;
+    const g = this.geom;
+    const rng = this.rng;
+    const m = this.massKg[i];
+    const s = this.s[i];
+
+    // --- calor que entra: haz (acumulado en qStep) + cavidades RF
+    let Qin = this.qStep[i];
+    this.qStep[i] = 0;
+    const absorb = this.water[i] + (mat.conductive ? 0.6 : 0);
+    if (absorb > 0 && g.A > 0.01) {
+      let w = 0;
+      for (let k = 0; k < GAPS; k++) {
+        let d = Math.abs(s - this.gapCache[k]);
+        d = Math.min(d, 1 - d) * L;
+        const u = d / (g.aperture * 3);
+        w += Math.exp(-u * u);
+      }
+      if (w > 0.01) {
+        // como un microondas: hasta ≈2,5 kW, menos si el objeto es diminuto
+        const P = 2500 * g.A * g.A * Math.min(absorb, 1) * w * Math.min(1, m / 0.05);
+        Qin += P * dt;
+        this.kindEnergy[this.kind[i]] += P * dt;
+        if (mat.conductive && rng.next() < w * g.A * dt * 5) this.spawnSparks(i, 4, L, 0);
+      }
+    }
+    const Pin = Qin / dt;
+    this.power[i] += (Pin - this.power[i]) * Math.min(1, dt * 2);
+
+    // --- calor que sale: radiación térmica (en vacío no hay convección)
+    let T = this.temp[i];
+    const Tk = T + 273.15;
+    const area = 6 * Math.pow(m / 1200, 2 / 3);
+    const Prad = 0.8 * SIGMA_SB * area * (Tk * Tk * Tk * Tk - 293.15 ** 4);
+    const Q = Qin - Prad * dt;
+
+    let st = this.tstatus[i];
+    const C = m * mat.c;
+    if (this.water[i] > 0.002 && T >= 100 && Q > 0) {
+      // ebullición: el calor se va en evaporar agua (calor latente)
+      const dm = Q / LATENT;
+      this.water[i] = Math.max(0, this.water[i] - dm / m);
+      const pPerKg = this.power[i] / m;
+      if (st !== TStatus.CHARRED && st !== TStatus.MELTED) st = TStatus.BOILING;
+      // la presión del vapor dentro de la piel revienta la fruta si hierve deprisa
+      if ((mat.type === 'fruit' || (mat.type === 'organic' && m < 1)) && pPerKg > BURST_W_PER_KG) {
+        this.destroyTarget(i, TStatus.BURST);
+        return;
+      }
+      this.steamAcc[i] += dt * Math.min(20, 2 + pPerKg / 300);
+    } else {
+      T = Math.max(T_AMB, T + Q / C);
+    }
+    this.temp[i] = T;
+
+    // --- desenlace según el material
+    if (mat.type === 'battery' && T >= (mat.melt ?? 150)) {
+      this.destroyTarget(i, TStatus.EXPLODED);
+      return;
+    }
+    if (st !== TStatus.CHARRED && st !== TStatus.MELTED) {
+      if ((mat.type === 'fruit' || mat.type === 'organic') && T >= 300) st = TStatus.CHARRED;
+      else if (mat.melt !== undefined && mat.type !== 'battery' && T >= mat.melt) st = TStatus.MELTED;
+      else if (st === TStatus.BOILING && (this.water[i] <= 0.002 || T < 99)) st = mat.water > 0 && this.water[i] < mat.water * 0.5 ? TStatus.DRY : TStatus.WARM;
+      else if (st !== TStatus.BOILING && st !== TStatus.DRY) st = T > 35 ? TStatus.WARM : TStatus.OK;
+    }
+    this.tstatus[i] = st;
+    if (st === TStatus.CHARRED && T > 200) this.steamAcc[i] += dt * 2;
+    if (this.steamAcc[i] >= 1) {
+      const n = Math.floor(this.steamAcc[i]);
+      this.steamAcc[i] -= n;
+      this.spawnSteam(i, n, st === TStatus.CHARRED || mat.type === 'rubber');
+    }
+
+    // --- imanes: lo ferromagnético es arrastrado al cuadrupolo más cercano
+    if (!this.stuck[i] && mat.ferro >= 0.1 && m < 20000) {
+      const sq = Math.round((s - 1 / 24) * 12) / 12 + 1 / 24;
+      let d = sq + (((i % 7) - 3) * (kd.modelSize ?? 12) * 0.55) / L - s;
+      d -= Math.round(d);
+      const dist = d * L;
+      if (Math.abs(dist) < 1.5) {
+        this.stuck[i] = 1;
+        // varios objetos pegados al mismo imán se reparten a lo largo de él
+        const jit = (((i % 7) - 3) * (kd.modelSize ?? 12) * 0.55) / L;
+        const sj = sq + jit;
+        this.s[i] = sj - Math.floor(sj);
+        this.vx[i] = 0;
+      } else {
+        const acc = (60 + 900 * mat.ferro) / (1 + m / 3000);
+        let v = this.vx[i] + Math.sign(dist) * acc * dt;
+        v *= Math.exp(-dt * 0.8);
+        if (Math.abs(v * dt) > Math.abs(dist)) v = dist / dt;
+        this.vx[i] = v;
+        this.s[i] = s + (v * dt) / L;
+        this.s[i] -= Math.floor(this.s[i]);
+      }
+    }
+
+    // --- posición: lo fundido escurre hasta el fondo del tubo
+    if (st === TStatus.MELTED) this.offZ[i] += (-g.aperture * 0.75 - this.offZ[i]) * Math.min(1, dt * 1.5);
+    g.sample(this.s[i]);
+    this.x[i] = g.sx + g.snx * this.off[i];
+    this.y[i] = g.sy + g.sny * this.off[i];
+    this.z[i] = this.offZ[i];
+  }
+
+  /** Protección de máquina: demasiadas partículas perdidas contra objetos → beam dump. */
+  private checkProtection() {
+    let abs = 0;
+    for (let k = 0; k < this.absorbBins.length; k++) if (k !== this.eventBinIdx) abs += this.absorbBins[k];
+    abs = (abs / (this.absorbBins.length - 1)) * 10;
+    let nAcc = 0;
+    for (let i = 0; i < CAPACITY; i++) if (this.state[i] === PState.ACCEL) nAcc++;
+    if (nAcc > 20 && abs > Math.max(25, nAcc * 0.2)) {
+      for (let i = 0; i < CAPACITY; i++) if (this.state[i] === PState.ACCEL) this.kill(i);
+      this.totals.dumps++;
+      this.absorbBins.fill(0);
+      this.lastDumpTime = this.time;
+    }
+  }
+
+  private targetSummary(): { targets: TargetKindSummary[]; depositW: number; absorbRate: number } {
+    const nk = OBJECT_KINDS.length;
+    const cnt = new Int32Array(nk);
+    const sumT = new Float64Array(nk);
+    const maxT = new Float32Array(nk);
+    const stuck = new Int32Array(nk);
+    const pw = new Float64Array(nk);
+    const stc = new Int32Array(nk * 8);
+    let depositW = 0;
+    for (let i = 0; i < CAPACITY; i++) {
+      if (this.state[i] !== PState.TARGET) continue;
+      const k = this.kind[i];
+      cnt[k]++;
+      sumT[k] += this.temp[i];
+      if (this.temp[i] > maxT[k]) maxT[k] = this.temp[i];
+      stuck[k] += this.stuck[i];
+      pw[k] += this.power[i];
+      depositW += this.power[i];
+      stc[k * 8 + this.tstatus[i]]++;
+    }
+    const targets: TargetKindSummary[] = [];
+    for (let k = 0; k < nk; k++) {
+      const mat = OBJECT_KINDS[k].mat;
+      if (!mat || (cnt[k] === 0 && this.kindDestroyed[k] === 0)) continue;
+      let status = 0;
+      let best = -1;
+      // el estado "más grave" presente gana si afecta a ≥ 1 ejemplar
+      for (const sId of [TStatus.MELTED, TStatus.CHARRED, TStatus.BOILING, TStatus.DRY, TStatus.WARM, TStatus.OK]) {
+        if (stc[k * 8 + sId] > 0 && best < 0) {
+          status = sId;
+          best = sId;
+        }
+      }
+      if (cnt[k] === 0) status = mat.type === 'battery' ? TStatus.EXPLODED : TStatus.BURST;
+      targets.push({
+        kind: k,
+        count: cnt[k],
+        destroyed: this.kindDestroyed[k],
+        maxT: cnt[k] ? maxT[k] : 0,
+        meanT: cnt[k] ? sumT[k] / cnt[k] : 0,
+        status,
+        stuck: stuck[k],
+        energyJ: this.kindEnergy[k],
+        powerW: pw[k],
+        pInt: 1 - Math.exp(-mat.areal / LAMBDA_I),
+      });
+    }
+    let abs = 0;
+    for (let k = 0; k < this.absorbBins.length; k++) if (k !== this.eventBinIdx) abs += this.absorbBins[k];
+    return { targets, depositW, absorbRate: (abs / (this.absorbBins.length - 1)) * 10 };
   }
 
   /** Posiciones s (0..1) de los gaps RF, para el renderer y las etiquetas. */

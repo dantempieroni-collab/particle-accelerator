@@ -26,26 +26,38 @@ export function InjectionPanel(p: Props) {
       <Section label="Partículas">
         <PresetGrid items={INJECT_PRESETS.filter((ip) => ip.category === 'particle')} value={p.preset} onPick={p.setPreset} />
       </Section>
-      <Section label="Objetos cotidianos" right={<span className="dim">al acelerador</span>}>
+      <Section label="Objetos cotidianos" right={<span className="dim">blancos en el tubo</span>}>
         <PresetGrid items={INJECT_PRESETS.filter((ip) => ip.category === 'everyday')} value={p.preset} onPick={p.setPreset} />
       </Section>
       <Section label={kd ? kd.name : 'Mezcla'}>
         {kd ? (
           <>
             {kd.note && <div className="hint note">{kd.note}</div>}
-            <div className="kv-grid">
-              {kd.realMass && (<><span>masa real</span><b>{kd.realMass}</b></>)}
-              <span>masa (sim)</span><b>{kd.mass} GeV/c²</b>
-              <span>{kd.category === 'everyday' ? 'carga inducida' : 'carga'}</span><b>{kd.charge > 0 ? '+' : ''}{kd.charge} e</b>
-              <span>E₀</span><b>{fmtE(kd.energy0)} GeV</b>
-              <span>f resonante</span>
-              <b className={Math.abs(kd.resonance - p.frequency) < 1.5 ? 'ok' : 'warn'}>{kd.resonance} MHz</b>
-            </div>
+            {kd.mat ? (
+              <div className="kv-grid">
+                <span>masa real</span><b>{kd.realMass}</b>
+                <span>material</span><b>{kd.mat.label}</b>
+                <span>carga</span><b>0 (neutro)</b>
+                <span>espesor para el haz</span><b>{(kd.mat.areal / 10).toFixed(kd.mat.areal < 100 ? 1 : 0)} g/cm²</b>
+                <span>frena al haz</span><b>{((1 - Math.exp(-kd.mat.areal / 830)) * 100).toFixed(1)} %</b>
+                <span>calor específico</span><b>{kd.mat.c} J/kg·K</b>
+                {kd.mat.ferro >= 0.1 && (<><span>imanes</span><b className="warn">lo atraen</b></>)}
+                {kd.mat.melt !== undefined && (<><span>{kd.mat.type === 'battery' ? 'fuga térmica' : 'se funde a'}</span><b>{kd.mat.melt} °C</b></>)}
+              </div>
+            ) : (
+              <div className="kv-grid">
+                <span>masa (sim)</span><b>{kd.mass} GeV/c²</b>
+                <span>carga</span><b>{kd.charge > 0 ? '+' : ''}{kd.charge} e</b>
+                <span>E₀</span><b>{fmtE(kd.energy0)} GeV</b>
+                <span>f resonante</span>
+                <b className={Math.abs(kd.resonance - p.frequency) < 1.5 ? 'ok' : 'warn'}>{kd.resonance} MHz</b>
+              </div>
+            )}
           </>
         ) : (
           <div className="hint">
             {p.preset === 'everyday'
-              ? 'Mezcla de todos los objetos cotidianos: manzanas, edificios, vacas, pianos…'
+              ? 'Mezcla de todos los objetos cotidianos. Son neutros: quedan quietos en el tubo y el haz choca contra ellos.'
               : `Mezcla ponderada de los ${OBJECT_KINDS.filter((k) => k.category === 'particle').length} tipos de partícula, con distintas masas, cargas y resonancias.`}
           </div>
         )}

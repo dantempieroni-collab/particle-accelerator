@@ -25,12 +25,12 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Engine } from '../sim/engine';
 import { Geometry } from '../sim/geometry';
-import { PState } from '../sim/types';
+import { PState, TStatus, TSTATUS_LABELS } from '../sim/types';
 import { buildModel } from './models';
 import { OBJECT_KINDS, type ShapeKind } from '../presets/objects';
 
-export type LabelKey = 'inject' | 'focus' | 'accel' | 'impact' | 'decay';
-export const LABEL_KEYS: LabelKey[] = ['inject', 'focus', 'accel', 'impact', 'decay'];
+export type LabelKey = 'inject' | 'focus' | 'accel' | 'impact' | 'decay' | 'objetos';
+export const LABEL_KEYS: LabelKey[] = ['inject', 'focus', 'accel', 'impact', 'decay', 'objetos'];
 
 export interface RenderOptions {
   trails: boolean;
@@ -48,7 +48,7 @@ export const DEFAULT_RENDER_OPTIONS: RenderOptions = {
   dynamicRes: true,
   guides: true,
   grid: true,
-  labels: { inject: true, focus: true, accel: true, impact: true, decay: true },
+  labels: { inject: true, focus: true, accel: true, impact: true, decay: true, objetos: true },
 };
 
 // Trabajamos en espacio "tal cual" (sin conversión sRGB) para conservar la paleta.
@@ -63,12 +63,16 @@ const C_CREAM = new THREE.Color(239 / 255, 227 / 255, 196 / 255);
 const G_FRAG = OBJECT_KINDS.length;
 const G_DEFL = G_FRAG + 1;
 const G_COLL = G_FRAG + 2;
+const G_STEAM = G_FRAG + 3;
+const G_SPARK = G_FRAG + 4;
 
 const GROUP_COLORS: [number, number, number][] = [
   ...OBJECT_KINDS.map((k) => k.color),
   [255, 236, 200], // fragmentos
   [214, 92, 52], // deflectados (óxido)
   [255, 255, 255], // colisión (flash)
+  [210, 214, 220], // vapor
+  [255, 196, 110], // chispas / secundarias
 ];
 const SHAPE_ID: Record<ShapeKind, number> = { dot: 0, square: 1, diamond: 2, ring: 3, cross: 4 };
 /** Color de los fragmentos por tipo: partículas → crema; objetos cotidianos → su propio color. */
@@ -80,8 +84,43 @@ const FRAG_COLORS: [number, number, number][] = OBJECT_KINDS.map((k) =>
 const IS_MODEL: boolean[] = OBJECT_KINDS.map((k) => !!k.model);
 /** Máximo de instancias por modelo (cubre una prueba de estrés de un solo tipo). */
 const MODEL_CAP = 6000;
-const GROUP_SHAPES: number[] = [...OBJECT_KINDS.map((k) => SHAPE_ID[k.shape]), 0, 0, 0];
-const GROUP_SIZE: number[] = [...OBJECT_KINDS.map((k) => k.size), 0.7, 0.9, 2.6];
+const GROUP_SHAPES: number[] = [...OBJECT_KINDS.map((k) => SHAPE_ID[k.shape]), 0, 0, 0, 0, 0];
+const GROUP_SIZE: number[] = [...OBJECT_KINDS.map((k) => k.size), 0.7, 0.9, 2.6, 1.6, 0.45];
+
+const SMOKE: [number, number, number] = [120, 96, 78];
+const MODEL_BASE = 0.85;
+
+/** Color multiplicador de un blanco según temperatura y estado. */
+function targetColor(T: number, ts: number, out: THREE.Color) {
+  if (ts === TStatus.CHARRED) {
+    out.setRGB(0.13, 0.11, 0.1);
+    if (T > 500) out.r += Math.min(1.2, (T - 500) / 800); // brasas
+    return;
+  }
+  // base < 1: las superficies claras iluminadas no pasan el umbral del bloom;
+  // sólo brilla lo que está realmente caliente
+  let r = MODEL_BASE;
+  let g = MODEL_BASE;
+  let b = MODEL_BASE;
+  if (ts === TStatus.DRY) {
+    r = 0.5;
+    g = 0.37;
+    b = 0.26;
+  }
+  // incandescencia: rojo oscuro (≈500 °C) → naranja → blanco amarillento (>1500 °C)
+  if (T > 450) {
+    const k = Math.min(1, (T - 450) / 1300);
+    r += k * 3.2;
+    g += Math.max(0, k - 0.25) * 2.0;
+    b += Math.max(0, k - 0.6) * 1.4;
+  } else if (T > 60) {
+    // tibio → leve tono rojizo
+    const k = (T - 60) / 390;
+    g *= 1 - k * 0.25;
+    b *= 1 - k * 0.4;
+  }
+  out.setRGB(r, g, b);
+}
 
 /** Longitud de la historia de cada estela (frames de simulación). */
 const HIST = 10;
@@ -303,6 +342,7 @@ export class Renderer {
   private readonly coreLight = new THREE.PointLight(0xffd59a, 3, 0, 0);
   private readonly mtx = new THREE.Matrix4();
   private readonly quat = new THREE.Quaternion();
+  private readonly col = new THREE.Color();
   private readonly euler = new THREE.Euler();
   private readonly scl = new THREE.Vector3();
 
@@ -424,6 +464,9 @@ export class Renderer {
       }
       const mesh = new THREE.InstancedMesh(buildModel(k.model), this.modelMat, MODEL_CAP);
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      // color por instancia: temperatura, carbonizado, incandescencia
+      mesh.setColorAt(0, new THREE.Color(1, 1, 1));
+      mesh.instanceColor!.setUsage(THREE.DynamicDrawUsage);
       mesh.count = 0;
       mesh.frustumCulled = false;
       mesh.renderOrder = 5;
@@ -696,7 +739,14 @@ export class Renderer {
 
   private group(engine: Engine, i: number) {
     const st = engine.state[i];
-    return st === PState.FRAGMENT ? G_FRAG : st === PState.DEFLECTED ? G_DEFL : st === PState.COLLIDED ? G_COLL : engine.kind[i];
+    switch (st) {
+      case PState.FRAGMENT: return G_FRAG;
+      case PState.DEFLECTED: return G_DEFL;
+      case PState.COLLIDED: return G_COLL;
+      case PState.STEAM: return G_STEAM;
+      case PState.SPARK: return G_SPARK;
+      default: return engine.kind[i];
+    }
   }
 
   private visible(engine: Engine, i: number) {
@@ -715,10 +765,12 @@ export class Renderer {
     let v = 0;
     for (let i = 0; i < cap; i++) {
       if (!this.visible(engine, i)) continue;
+      const st = engine.state[i];
+      if (st === PState.STEAM || st === PState.TARGET) continue;
       const grp = this.group(engine, i);
       const [r, g, b] = grp === G_FRAG ? FRAG_COLORS[engine.kind[i]] : GROUP_COLORS[grp];
-      let base = (grp === G_FRAG ? 0.6 : 0.45) * fadeK;
-      if (grp === G_FRAG || grp === G_DEFL) base *= Math.min(1, engine.life[i] * 1.2);
+      let base = (grp === G_FRAG ? 0.6 : grp === G_SPARK ? 0.9 : 0.45) * fadeK;
+      if (grp === G_FRAG || grp === G_DEFL || grp === G_SPARK) base *= Math.min(1, engine.life[i] * 1.2);
       // los objetos con modelo 3D llevan una estela más tenue para no taparlos
       if (grp !== G_FRAG && IS_MODEL[engine.kind[i]]) base *= 0.3;
       for (let k = 0; k < HIST - 1; k++) {
@@ -755,17 +807,31 @@ export class Renderer {
       if (!mesh || !this.visible(engine, i)) continue;
       const st = state[i];
       if (st === PState.FRAGMENT) continue;
+      if (st === PState.STEAM || st === PState.SPARK) continue;
       const n = counts[k];
       if (n >= MODEL_CAP) continue;
-      // giro propio de cada objeto, distinto por slot
-      const a = Math.max(0, age[i]) + (i % 97) * 0.37;
-      const spin = 0.6 + (i % 5) * 0.25;
-      this.euler.set(a * spin * 0.9 + i, a * spin * 1.3 + i * 0.5, a * spin * 0.6);
-      this.quat.setFromEuler(this.euler);
       let sc = OBJECT_KINDS[k].modelSize ?? 12;
-      if (st === PState.DEFLECTED) sc *= Math.min(1, life[i] * 0.9);
-      else if (st === PState.COLLIDED) sc *= 1.25;
-      this.scl.set(sc, sc, sc);
+      if (st === PState.TARGET || st === PState.INJECT) {
+        // un objeto neutro no gira ni se acelera: queda apoyado, orientado al azar en yaw
+        this.euler.set(0, (i % 61) * 0.103, 0);
+        this.quat.setFromEuler(this.euler);
+        const ts = engine.tstatus[i];
+        if (st === PState.TARGET && ts === TStatus.MELTED) this.scl.set(sc * 1.35, sc * 0.32, sc * 1.35);
+        else if (st === PState.TARGET && ts === TStatus.DRY) this.scl.set(sc * 0.85, sc * 0.8, sc * 0.85);
+        else this.scl.set(sc, sc, sc);
+        targetColor(st === PState.TARGET ? engine.temp[i] : 20, st === PState.TARGET ? ts : 0, this.col);
+      } else {
+        // giro propio de cada objeto, distinto por slot
+        const a = Math.max(0, age[i]) + (i % 97) * 0.37;
+        const spin = 0.6 + (i % 5) * 0.25;
+        this.euler.set(a * spin * 0.9 + i, a * spin * 1.3 + i * 0.5, a * spin * 0.6);
+        this.quat.setFromEuler(this.euler);
+        if (st === PState.DEFLECTED) sc *= Math.min(1, life[i] * 0.9);
+        else if (st === PState.COLLIDED) sc *= 1.25;
+        this.scl.set(sc, sc, sc);
+        this.col.setRGB(MODEL_BASE, MODEL_BASE, MODEL_BASE);
+      }
+      mesh.setColorAt(n, this.col);
       this.tmp.set(x[i], z[i], y[i]);
       this.mtx.compose(this.tmp, this.quat, this.scl);
       mesh.setMatrixAt(n, this.mtx);
@@ -779,6 +845,10 @@ export class Renderer {
         mesh.instanceMatrix.clearUpdateRanges();
         mesh.instanceMatrix.addUpdateRange(0, counts[k] * 16);
         mesh.instanceMatrix.needsUpdate = true;
+        const ic = mesh.instanceColor!;
+        ic.clearUpdateRanges();
+        ic.addUpdateRange(0, counts[k] * 3);
+        ic.needsUpdate = true;
       }
     }
     this.coreLight.intensity = 1.2 + Math.min(engine.coreFlash, 4) * 0.5;
@@ -798,8 +868,9 @@ export class Renderer {
       if (!this.visible(engine, i)) continue;
       const grp = this.group(engine, i);
       // los objetos cotidianos se dibujan como modelo 3D (salvo fragmentos y el flash de choque)
-      if (IS_MODEL[engine.kind[i]] && grp !== G_FRAG && grp !== G_COLL) continue;
-      const c = grp === G_FRAG ? FRAG_COLORS[engine.kind[i]] : GROUP_COLORS[grp];
+      if (IS_MODEL[engine.kind[i]] && grp < G_FRAG) continue;
+      const smoke = grp === G_STEAM && engine.m[i] < 0;
+      const c = grp === G_FRAG ? FRAG_COLORS[engine.kind[i]] : smoke ? SMOKE : GROUP_COLORS[grp];
       pos[n * 3] = engine.x[i];
       pos[n * 3 + 1] = engine.z[i];
       pos[n * 3 + 2] = engine.y[i];
@@ -808,7 +879,13 @@ export class Renderer {
       col[n * 3 + 2] = c[2] / 255;
       size[n] = 8 * GROUP_SIZE[grp] * density;
       shape[n] = GROUP_SHAPES[grp];
-      alpha[n] = grp === G_FRAG || grp === G_DEFL ? Math.min(1, engine.life[i] * 1.2) : 1;
+      alpha[n] =
+        grp === G_STEAM
+          ? Math.min(1, engine.life[i]) * (smoke ? 0.35 : 0.22)
+          : grp === G_FRAG || grp === G_DEFL || grp === G_SPARK
+            ? Math.min(1, engine.life[i] * 1.2)
+            : 1;
+      if (grp === G_STEAM) size[n] *= 1 + engine.age[i] * 1.5;
       n++;
     }
     touch(this.heads, n, 'position', 'aColor', 'aSize', 'aShape', 'aAlpha');
@@ -865,7 +942,8 @@ export class Renderer {
     }
 
     const o = this.options.labels;
-    if (!LABEL_KEYS.some((k) => o[k])) return;
+    if (o.objetos) this.drawTargetTags(engine, ctx);
+    if (!LABEL_KEYS.some((k) => o[k] && k !== 'objetos')) return;
     const items: { x: number; y: number; text: string; sub: string; dir: number }[] = [];
     if (o.inject) {
       g.sample(0);
@@ -911,6 +989,54 @@ export class Renderer {
       ctx.fillStyle = `rgba(${GOLD},0.75)`;
       ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText(it.sub, tx, ly + 7);
+    }
+  }
+
+  /** Etiquetas sobre los blancos más calientes: temperatura y estado. */
+  private drawTargetTags(engine: Engine, ctx: CanvasRenderingContext2D) {
+    const MAX = this.cssW < 600 ? 6 : 12;
+    const best: number[] = [];
+    const { state, temp, power } = engine;
+    const score = (i: number) => temp[i] + power[i] * 1e-3;
+    for (let i = 0; i < engine.capacity; i++) {
+      if (state[i] !== PState.TARGET) continue;
+      const sc = score(i);
+      if (best.length === MAX && sc <= score(best[MAX - 1])) continue;
+      let p = best.length < MAX ? best.length : MAX - 1;
+      while (p > 0 && score(best[p - 1]) < sc) {
+        if (p < MAX) best[p] = best[p - 1];
+        p--;
+      }
+      best[p] = i;
+    }
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    const placed: [number, number][] = [];
+    for (const i of best) {
+      const kd = OBJECT_KINDS[engine.kind[i]];
+      const sp = this.worldToScreen(engine.x[i], engine.y[i], engine.z[i] + (kd.modelSize ?? 12) * 0.6);
+      if (!sp) continue;
+      const [sx, sy] = sp;
+      // evita etiquetas encimadas
+      if (placed.some(([px, py]) => Math.abs(px - sx) < 120 && Math.abs(py - sy) < 30)) continue;
+      placed.push([sx, sy]);
+      const T = temp[i];
+      const ts = engine.tstatus[i];
+      const label = `${kd.short} ${T < 1000 ? T.toFixed(0) : (T / 1000).toFixed(2) + 'k'} °C`;
+      const sub = `${TSTATUS_LABELS[ts]}${engine.stuck[i] ? ' · 🧲 pegado al imán' : ''}`;
+      const hot = T > 100 || ts === TStatus.MELTED || ts === TStatus.CHARRED;
+      ctx.strokeStyle = `rgba(${GOLD},0.45)`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + 10, sy - 14);
+      ctx.stroke();
+      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = hot ? 'rgba(255,170,110,0.95)' : `rgba(${CREAM},0.9)`;
+      ctx.fillText(label, sx + 12, sy - 20);
+      ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = `rgba(${GOLD},0.75)`;
+      ctx.fillText(sub, sx + 12, sy - 8);
     }
   }
 }

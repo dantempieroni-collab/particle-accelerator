@@ -82,7 +82,7 @@ const BUILDERS: Record<ModelKey, () => THREE.BufferGeometry[]> = {
   },
   car: () => [
     part(box(1.0, 0.26, 0.48), c(0x2fa3b8), M(0, -0.02, 0)),
-    part(box(0.52, 0.22, 0.44), c(0x9ad8e4), M(-0.05, 0.22, 0)),
+    part(box(0.52, 0.22, 0.44), c(0x3f8796), M(-0.05, 0.22, 0)),
     ...[-0.32, 0.32].flatMap((x) =>
       [-0.25, 0.25].map((z) => part(cyl(0.13, 0.13, 0.1, 10), c(0x161616), M(x, -0.15, z, Math.PI / 2))),
     ),
@@ -114,20 +114,20 @@ const BUILDERS: Record<ModelKey, () => THREE.BufferGeometry[]> = {
     ...[[-0.42, 0.22], [0.42, 0.22], [0, -0.22]].map(([x, z]) => part(cyl(0.03, 0.03, 0.3, 5), c(0x141210), M(x, -0.27, z))),
   ],
   cow: () => [
-    part(box(0.9, 0.42, 0.42), (p) => (hash3(Math.round(p.x * 5), Math.round(p.y * 5), Math.round(p.z * 5)) > 0.6 ? c(0x1c1c1c) : c(0xf2eee4))),
-    part(box(0.3, 0.28, 0.3), c(0xf2eee4), M(0.56, 0.12, 0)),
+    part(box(0.9, 0.42, 0.42), (p) => (hash3(Math.round(p.x * 5), Math.round(p.y * 5), Math.round(p.z * 5)) > 0.6 ? c(0x1c1c1c) : c(0xbdb7ab))),
+    part(box(0.3, 0.28, 0.3), c(0xbdb7ab), M(0.56, 0.12, 0)),
     part(box(0.12, 0.12, 0.26), c(0xe7a3a0), M(0.73, 0.04, 0)),
     part(cone(0.03, 0.12, 5), c(0xe8dcc0), M(0.56, 0.32, 0.1)),
     part(cone(0.03, 0.12, 5), c(0xe8dcc0), M(0.56, 0.32, -0.1)),
-    ...[[-0.33, 0.14], [-0.33, -0.14], [0.33, 0.14], [0.33, -0.14]].map(([x, z]) => part(box(0.1, 0.32, 0.1), c(0xf2eee4), M(x, -0.35, z))),
+    ...[[-0.33, 0.14], [-0.33, -0.14], [0.33, 0.14], [0.33, -0.14]].map(([x, z]) => part(box(0.1, 0.32, 0.1), c(0xbdb7ab), M(x, -0.35, z))),
     part(cyl(0.015, 0.015, 0.35, 4), c(0x1c1c1c), M(-0.5, -0.05, 0, 0, 0, 0.6)),
   ],
   satellite: () => [
     part(box(0.32, 0.32, 0.32), c(0xe8b84a)),
     part(box(0.62, 0.02, 0.3), (p) => (Math.abs(p.x * 10) % 1 < 0.15 ? c(0x8a9ab0) : c(0x1e3e8c)), M(0.5, 0, 0)),
     part(box(0.62, 0.02, 0.3), (p) => (Math.abs(p.x * 10) % 1 < 0.15 ? c(0x8a9ab0) : c(0x1e3e8c)), M(-0.5, 0, 0)),
-    part(cone(0.16, 0.12, 10), c(0xdedede), M(0, 0.24, 0, Math.PI)),
-    part(cyl(0.01, 0.01, 0.2, 4), c(0xdedede), M(0, 0.35, 0)),
+    part(cone(0.16, 0.12, 10), c(0xb4b4b4), M(0, 0.24, 0, Math.PI)),
+    part(cyl(0.01, 0.01, 0.2, 4), c(0xb4b4b4), M(0, 0.35, 0)),
   ],
   asteroid: () => {
     const g = new THREE.IcosahedronGeometry(0.5, 1);

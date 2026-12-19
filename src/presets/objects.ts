@@ -1,8 +1,8 @@
 /**
  * Catálogo de objetos inyectables y presets de escenario.
- * Las unidades son arbitrarias pero coherentes: masa en "GeV/c²", carga en e,
- * energía en GeV. `resonance` es la frecuencia RF (MHz) a la que el objeto
- * se acelera mejor: ligeros → alta frecuencia, pesados → baja frecuencia.
+ * Partículas: unidades de simulación (masa en "GeV/c²", carga en e, energía en
+ * GeV); `resonance` es la frecuencia RF (MHz) a la que se aceleran mejor.
+ * Objetos cotidianos: propiedades físicas reales (Material) en SI.
  */
 export type ShapeKind = 'dot' | 'square' | 'diamond' | 'ring' | 'cross';
 
@@ -12,6 +12,35 @@ export type ModelKey =
   | 'asteroid' | 'watermelon' | 'ball' | 'rocket' | 'pizza' | 'phone' | 'tree';
 
 export type Category = 'particle' | 'everyday';
+
+/** Tipo de material: decide qué le pasa al calentarse. */
+export type MaterialType = 'fruit' | 'organic' | 'metal' | 'rock' | 'rubber' | 'battery' | 'concrete';
+
+/**
+ * Propiedades físicas reales de un objeto macroscópico. Con ellas el motor
+ * calcula cómo interactúa con el haz, los imanes y las cavidades RF.
+ */
+export interface Material {
+  type: MaterialType;
+  /** Masa en kg. */
+  massKg: number;
+  /** Fracción de agua (0–1): se calienta con la RF y hierve a 100 °C. */
+  water: number;
+  /** Fracción ferromagnética (hierro/acero, 0–1): los imanes la atraen. */
+  ferro: number;
+  /** Conductor eléctrico: la RF induce corrientes, calor y chispas. */
+  conductive: boolean;
+  /** Calor específico en J/(kg·K). */
+  c: number;
+  /** Espesor másico que cruza el haz, en kg/m² (= g/cm² × 10). */
+  areal: number;
+  /** Temperatura (°C) a la que se funde, se derrite o entra en fuga térmica. */
+  melt?: number;
+  /** Texto con el material, para el HUD. */
+  label: string;
+}
+
+
 
 export interface ObjectKind {
   id: number;
@@ -32,9 +61,11 @@ export interface ObjectKind {
   /** Sólo objetos cotidianos: modelo 3D y su tamaño en unidades de mundo. */
   model?: ModelKey;
   modelSize?: number;
-  /** Masa real, como texto (la masa de simulación es una escala jugable). */
+  /** Masa real, como texto. */
   realMass?: string;
   note?: string;
+  /** Sólo objetos cotidianos: propiedades físicas reales. */
+  mat?: Material;
 }
 
 export const OBJECT_KINDS: ObjectKind[] = [
@@ -74,35 +105,65 @@ export const OBJECT_KINDS: ObjectKind[] = [
     size: 1, color: [180, 170, 150], shape: 'cross', fragments: [1, 2], category: 'particle',
   },
   ...everyday([
-    // key, nombre, símbolo, masa sim, carga inducida, f resonante, sección eficaz, color, modelo, tamaño, masa real, nota
-    ['apple', 'Manzanas', '🍎', 22, 2.4, 2.8, 3.2, [214, 48, 40], 'apple', 11, '≈ 150 g', 'Se parte en trozos rojos al chocar. Mejor con f baja.'],
-    ['building', 'Edificios', '🏢', 260, 12, 0.8, 9, [150, 168, 190], 'building', 36, '≈ 50 000 t', 'Enorme y lento: más ancho que la guía. Necesita R grande y f muy baja.'],
-    ['car', 'Coches', '🚗', 90, 6, 1.6, 6, [70, 170, 190], 'car', 24, '≈ 1 200 kg', 'Pesado. Gira sobre sí mismo mientras orbita.'],
-    ['banana', 'Plátanos', '🍌', 16, 2, 3.6, 2.6, [246, 210, 70], 'banana', 14, '≈ 120 g', 'Ligero para su tamaño; resuena hacia 3–4 MHz.'],
-    ['duck', 'Patos de goma', '🦆', 6, 1.6, 5.2, 2, [255, 214, 40], 'duck', 12, '≈ 30 g', 'Muy ligero: acelera rápido en la cavidad RF.'],
-    ['piano', 'Pianos', '🎹', 140, 7, 1.1, 7, [40, 36, 34], 'piano', 26, '≈ 300 kg', 'Al impactar suelta muchos fragmentos.'],
-    ['cow', 'Vacas', '🐄', 110, 5, 1.3, 7, [236, 232, 222], 'cow', 26, '≈ 600 kg', 'Sí, una vaca. Esférica no: low-poly.'],
-    ['satellite', 'Satélites', '🛰️', 70, 8, 2.2, 5, [232, 190, 90], 'satellite', 24, '≈ 250 kg', 'Mucha carga inducida en los paneles: se enfoca bien.'],
-    ['asteroid', 'Asteroides', '☄️', 180, 4, 0.9, 8, [140, 122, 104], 'asteroid', 20, '≈ 10⁹ t', 'Roca densa: difícil de acelerar, se pierde con facilidad.'],
-    ['watermelon', 'Sandías', '🍉', 45, 3, 2.2, 4.5, [60, 150, 70], 'watermelon', 17, '≈ 5 kg', 'Fragmentos verdes y rojos por todas partes.'],
-    ['ball', 'Balones', '⚽', 12, 2.2, 4.4, 2.4, [240, 240, 236], 'ball', 12, '≈ 430 g', 'Ligero y estable en el anillo circular.'],
-    ['rocket', 'Cohetes', '🚀', 75, 6, 2.6, 5, [236, 236, 240], 'rocket', 28, '≈ 500 t', 'Alineado o no, acaba en el núcleo.'],
-    ['pizza', 'Pizzas', '🍕', 9, 1.8, 4.8, 2.2, [240, 176, 70], 'pizza', 14, '≈ 120 g por porción', 'Porciones que giran en el haz.'],
-    ['phone', 'Teléfonos', '📱', 8, 3.5, 6.4, 1.8, [70, 120, 220], 'phone', 12, '≈ 180 g', 'Mucha carga para su masa: resuena alto (≈ 6 MHz).'],
-    ['tree', 'Árboles', '🌲', 120, 5, 1.0, 7.5, [60, 130, 70], 'tree', 30, '≈ 2 t', 'Grande y frondoso: alta sección eficaz.'],
+    ['apple', 'Manzanas', '🍎', [214, 48, 40], 'apple', 11, '150 g',
+      { type: 'fruit', massKg: 0.15, water: 0.85, ferro: 0, conductive: false, c: 3600, areal: 68, label: 'fruta · 85 % agua' },
+      'No tiene carga: el acelerador no la mueve ni la acelera. El haz la atraviesa (≈8 % interactúa), la calienta y, si hierve deprisa, revienta.'],
+    ['building', 'Edificios', '🏢', [150, 168, 190], 'building', 36, '50 000 t',
+      { type: 'concrete', massKg: 5e7, water: 0.02, ferro: 0.05, conductive: true, c: 880, areal: 6000, melt: 1500, label: 'hormigón + acero' },
+      'Unas 7 longitudes de interacción: absorbe todo el haz, como un «beam dump». Es tan masivo que su temperatura casi no cambia.'],
+    ['car', 'Coches', '🚗', [70, 170, 190], 'car', 24, '1 200 kg',
+      { type: 'metal', massKg: 1200, water: 0, ferro: 0.6, conductive: true, c: 500, areal: 270, melt: 1450, label: 'acero (ferromagnético)' },
+      'El acero es ferromagnético: los imanes lo arrastran hasta dejarlo pegado. Para fundirlo harían falta cientos de MJ.'],
+    ['banana', 'Plátanos', '🍌', [246, 210, 70], 'banana', 14, '120 g',
+      { type: 'fruit', massKg: 0.12, water: 0.75, ferro: 0, conductive: false, c: 3350, areal: 32, label: 'fruta · 75 % agua' },
+      'Fino: el haz lo atraviesa casi entero (≈4 % interactúa). Se cuece y se seca.'],
+    ['duck', 'Patos de goma', '🦆', [255, 214, 40], 'duck', 12, '30 g',
+      { type: 'rubber', massKg: 0.03, water: 0, ferro: 0, conductive: false, c: 2000, areal: 2, melt: 180, label: 'PVC hueco' },
+      'Es hueco: el haz casi no lo nota (≈0,2 %). Con calor suficiente se derrite hacia los 180 °C.'],
+    ['piano', 'Pianos', '🎹', [40, 36, 34], 'piano', 26, '300 kg',
+      { type: 'organic', massKg: 300, water: 0.08, ferro: 0.3, conductive: true, c: 1500, areal: 380, label: 'madera + placa de hierro' },
+      'La placa de hierro hace que los imanes lo arrastren. El haz carboniza la madera muy despacio.'],
+    ['cow', 'Vacas', '🐄', [236, 232, 222], 'cow', 26, '600 kg',
+      { type: 'organic', massKg: 600, water: 0.6, ferro: 0, conductive: false, c: 3500, areal: 600, label: 'tejido · 60 % agua' },
+      'Absorbe cerca de la mitad del haz que la cruza, pero con 600 kg se calienta muy despacio.'],
+    ['satellite', 'Satélites', '🛰️', [232, 190, 90], 'satellite', 24, '250 kg',
+      { type: 'metal', massKg: 250, water: 0, ferro: 0.03, conductive: true, c: 900, areal: 200, melt: 660, label: 'aluminio + electrónica' },
+      'El aluminio no es ferromagnético, pero conduce: en la cavidad RF se inducen corrientes y saltan chispas. Se funde a 660 °C.'],
+    ['asteroid', 'Asteroides', '☄️', [140, 122, 104], 'asteroid', 20, '10⁹ t',
+      { type: 'rock', massKg: 1e12, water: 0, ferro: 0.1, conductive: false, c: 800, areal: 25000, melt: 1200, label: 'roca y hierro' },
+      'Frena el haz por completo y ni se inmuta: no hay acelerador capaz de calentarlo.'],
+    ['watermelon', 'Sandías', '🍉', [60, 150, 70], 'watermelon', 17, '5 kg',
+      { type: 'fruit', massKg: 5, water: 0.92, ferro: 0, conductive: false, c: 4000, areal: 240, label: 'fruta · 92 % agua' },
+      'Es 92 % agua: la cavidad RF la calienta como un microondas. Si hierve deprisa, revienta.'],
+    ['ball', 'Balones', '⚽', [240, 240, 236], 'ball', 12, '430 g',
+      { type: 'rubber', massKg: 0.43, water: 0, ferro: 0, conductive: false, c: 1500, areal: 6, melt: 200, label: 'cuero/goma hueco' },
+      'Es hueco: el haz lo atraviesa casi sin tocarlo.'],
+    ['rocket', 'Cohetes', '🚀', [236, 236, 240], 'rocket', 28, '500 t',
+      { type: 'metal', massKg: 5e5, water: 0, ferro: 0.05, conductive: true, c: 900, areal: 300, melt: 660, label: 'aluminio' },
+      'Absorbe parte del haz, pero con 500 t no se calienta. Pesa demasiado para que el imán lo mueva.'],
+    ['pizza', 'Pizzas', '🍕', [240, 176, 70], 'pizza', 14, '120 g',
+      { type: 'organic', massKg: 0.12, water: 0.45, ferro: 0, conductive: false, c: 2500, areal: 8, label: 'masa · 45 % agua' },
+      'Casi transparente al haz, pero en la cavidad RF se recalienta y luego se tuesta.'],
+    ['phone', 'Teléfonos', '📱', [70, 120, 220], 'phone', 12, '180 g',
+      { type: 'battery', massKg: 0.18, water: 0, ferro: 0.05, conductive: true, c: 800, areal: 20, melt: 150, label: 'vidrio, metal, batería Li-ion' },
+      'Los imanes lo atraen y la RF lo calienta. Hacia los 150 °C la batería de litio entra en fuga térmica y explota.'],
+    ['tree', 'Árboles', '🌲', [60, 130, 70], 'tree', 30, '2 t',
+      { type: 'organic', massKg: 2000, water: 0.5, ferro: 0, conductive: false, c: 1700, areal: 280, label: 'madera · 50 % agua' },
+      'En el vacío no hay oxígeno, así que no arde: con calor se seca y se carboniza.'],
   ]),
 ];
 
-type EverydayRow = [string, string, string, number, number, number, number, [number, number, number], ModelKey, number, string, string];
+type EverydayRow = [string, string, string, [number, number, number], ModelKey, number, string, Material, string];
 
 function everyday(rows: EverydayRow[]): ObjectKind[] {
-  return rows.map(([key, name, short, mass, charge, resonance, crossSection, color, model, modelSize, realMass, note], i) => ({
+  return rows.map(([key, name, short, color, model, modelSize, realMass, mat, note], i) => ({
     id: 7 + i,
-    key, name, short, mass, charge, resonance, crossSection, color, model, modelSize, realMass, note,
-    energy0: mass * 0.004,
+    key, name, short, color, model, modelSize, realMass, note, mat,
+    // los campos de partícula no se usan: un objeto neutro no se acelera
+    mass: mat.massKg, charge: 0, energy0: 0, resonance: 0, crossSection: 0,
     size: 1.2,
     shape: 'square' as const,
-    fragments: [Math.max(3, Math.round(Math.sqrt(mass) * 0.5)), Math.max(5, Math.round(Math.sqrt(mass) * 0.9))] as [number, number],
+    fragments: [6, 12] as [number, number],
     category: 'everyday' as const,
   }));
 }

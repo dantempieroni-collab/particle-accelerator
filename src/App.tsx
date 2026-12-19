@@ -4,15 +4,18 @@ import { seedFromString } from './sim/rng';
 import type { FieldParams, Snapshot } from './sim/types';
 import { Renderer, DEFAULT_RENDER_OPTIONS, LABEL_KEYS, type RenderOptions } from './render/renderer';
 import { ControlPanel, type UIParams } from './hud/ControlPanel';
+import { ObjectsPanel } from './hud/ObjectsPanel';
 import { InjectionPanel } from './hud/InjectionPanel';
 import { TelemetryPanel } from './hud/TelemetryPanel';
 import { TopBar } from './hud/TopBar';
 import { useIsMobile } from './hud/useIsMobile';
+import { kindByKey } from './presets/objects';
 
-type Tab = 'campo' | 'inyeccion' | 'telemetria';
+type Tab = 'campo' | 'inyeccion' | 'objetos' | 'telemetria';
 const TABS: { id: Tab; label: string }[] = [
   { id: 'campo', label: 'Campo' },
-  { id: 'inyeccion', label: 'Inyectar' },
+  { id: 'inyeccion', label: 'Cargar' },
+  { id: 'objetos', label: 'Objetos' },
   { id: 'telemetria', label: 'Datos' },
 ];
 
@@ -53,6 +56,8 @@ export default function App() {
   const [hudVisible, setHudVisible] = useState(true);
   const [autoRotate, setAutoRotate] = useState(false);
   const [tab, setTab] = useState<Tab | null>(null);
+  const [beamLog, setBeamLog] = useState(14);
+  const [protection, setProtection] = useState(false);
   const isMobile = useIsMobile();
   const hotRef = useRef<HotState>({});
   hotRef.current = { params };
@@ -82,6 +87,12 @@ export default function App() {
     e.rainRate = rainRate;
     e.rainPreset = preset;
   }, [rainOn, rainRate, preset]);
+
+  useEffect(() => {
+    const e = engineRef.current!;
+    e.beamN = Math.pow(10, beamLog);
+    e.protection = protection;
+  }, [beamLog, protection]);
 
   useEffect(() => {
     if (rendererRef.current) rendererRef.current.controls.autoRotate = autoRotate;
@@ -239,6 +250,12 @@ export default function App() {
     />
   );
 
+  const objectsPanel = (
+    <ObjectsPanel snap={snap} beamLog={beamLog} setBeamLog={setBeamLog} protection={protection} setProtection={setProtection} />
+  );
+  const hasTargets = (snap?.targets.length ?? 0) > 0;
+  const showObjects = preset === 'everyday' || !!kindByKey(preset)?.mat;
+
   return (
     <div className={`app ${isMobile ? 'is-mobile' : ''}`}>
       <canvas ref={canvasRef} className="stage" />
@@ -252,6 +269,7 @@ export default function App() {
                 <div className="sheet">
                   {tab === 'campo' && controlPanel}
                   {tab === 'inyeccion' && injectionPanel}
+                  {tab === 'objetos' && objectsPanel}
                   {tab === 'telemetria' && <TelemetryPanel snap={snap} />}
                 </div>
               )}
@@ -271,7 +289,12 @@ export default function App() {
           ) : (
             <>
               <div className="side side-left">{controlPanel}</div>
-              <div className="side side-right">{injectionPanel}</div>
+              <div className="side side-right">
+                {/* con objetos en el tubo, su interacción va primero */}
+                {hasTargets && objectsPanel}
+                {injectionPanel}
+                {!hasTargets && showObjects && objectsPanel}
+              </div>
               <div className="bottom-dock">
                 <TelemetryPanel snap={snap} />
               </div>

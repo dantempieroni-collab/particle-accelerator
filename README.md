@@ -23,7 +23,12 @@ Estética de consola técnica: fondo obsidiana, líneas doradas/ámbar, núcleo 
 - **Física simplificada pero acoplada:** rigidez magnética (`Emax = |q|·R·k`), ganancia RF según amplitud, resonancia de cada tipo con `f` y ventanas de gap según la fase, velocidad relativista (`γ = 1 + E/m`), oscilación betatrón con ruido según la inestabilidad del régimen, choques por densidad de sector, extracción hacia el núcleo, impacto y fragmentación.
 - **Inyección masiva:** pool SoA con `TypedArray`s (16 384 slots, sin basura por frame), con ráfagas, modo lluvia continuo y pruebas de estrés de 500, 2 000 y 5 000 objetos.
 - **Presets de objetos:** electrones, protones, iones pesados, esferas metálicas, cubos/fragmentos, micro-sondas, neutros y enjambre mixto. Cada objeto tiene masa, carga, energía y estado (`inyectando`, `acelerando`, `impacto`, `colisionado`, `fragmentado`, `deflectado`).
-- **Objetos cotidianos:** manzanas, edificios, coches, plátanos, patos de goma, pianos, vacas, satélites, asteroides, sandías, balones, cohetes, pizzas, teléfonos y árboles, más una "mezcla de todo". Cada uno es un modelo 3D low-poly hecho con primitivas de three.js (`src/render/models.ts`) y dibujado con `InstancedMesh`, así que caben miles. Cada objeto tiene su masa real, una masa y una "carga inducida" de simulación, y su frecuencia de resonancia. Giran mientras orbitan, los ilumina el núcleo y al chocar se parten en fragmentos de su propio color.
+- **Objetos cotidianos:** manzanas, edificios, coches, plátanos, patos de goma, pianos, vacas, satélites, asteroides, sandías, balones, cohetes, pizzas, teléfonos y árboles, más una "mezcla de todo". Cada uno es un modelo 3D low-poly hecho con primitivas de three.js (`src/render/models.ts`) y dibujado con `InstancedMesh`, así que caben miles.
+- **Interacción realista con los objetos:** cada objeto tiene propiedades físicas reales (masa en kg, material, fracción de agua y de hierro, calor específico, espesor másico en la línea del haz). Como son eléctricamente neutros, el acelerador **no** los acelera ni los curva: quedan quietos dentro del tubo y es el haz el que choca contra ellos.
+  - Cada partícula que cruza un objeto interactúa con probabilidad `1 − exp(−t/λ)` (λ ≈ 83 g/cm², la longitud de interacción nuclear). Si interactúa, se absorbe y genera una lluvia de secundarias (chispas); si no, pierde ≈ 2 MeV por g/cm² por ionización y se dispersa. Un pato de goma hueco frena el 0,2 % del haz, una manzana el 8 %, un árbol el 29 % y un edificio el 100 % (funciona como un *beam dump*).
+  - La energía depositada calienta el objeto según su masa y calor específico, con ebullición del agua (calor latente) y radiación térmica. El desenlace depende del material: la fruta revienta si hierve deprisa, la madera y el tejido se carbonizan (en vacío no hay llama), los metales se funden y escurren al fondo del tubo, la batería de un teléfono entra en fuga térmica y explota, y un edificio o un asteroide casi no se calientan.
+  - Las cavidades RF calientan como un microondas lo que tiene agua o conduce (los conductores sueltan chispas). Los imanes arrastran lo ferromagnético (coches, pianos, teléfonos) hasta dejarlo pegado.
+  - Panel **Interacción con objetos**: intensidad del haz (partículas reales por punto, de 10¹⁰ a 10¹⁶), protección de máquina (*beam dump* automático), potencia depositada y, por tipo de objeto, temperatura máxima, estado y qué fracción del haz frena. Sobre la escena, etiquetas con la temperatura y el estado de los objetos más calientes (etiqueta `objetos`).
 - **Presets de campo:** Sincrotrón, Elíptico, Cavidad RF, Espiral y Lissajous.
 - **HUD de telemetría:** FPS, objetos, eventos/s, colisiones, impactos, pérdidas, energía media y máxima, y actualizaciones/s. También incluye histograma de energía, señal RF + corriente de haz, espectro (DFT), matriz de ocupación θ×r, barras de estado y pesos de cada modo geométrico.
 - **Etiquetas flotantes** `inject · focus · accel · impact · decay`, que se pueden activar u ocultar una a una.
@@ -63,7 +68,7 @@ Requiere Node.js ≥ 20.19 (recomendado 22).
 ```
 src/
 ├── sim/                 # motor de simulación (TS puro, sin React ni DOM)
-│   ├── engine.ts        # pool SoA, paso fijo 1/120 s, estados, colisiones, telemetría
+│   ├── engine.ts        # pool SoA, paso fijo 1/120 s, estados, colisiones, haz contra objetos, termodinámica, telemetría
 │   ├── geometry.ts      # modos geométricos, pesos por frecuencia, LUT por longitud de arco
 │   ├── rng.ts           # PRNG mulberry32 + seed desde texto
 │   └── types.ts         # estados, parámetros y snapshot
@@ -74,11 +79,12 @@ src/
 │   ├── TopBar.tsx       # contadores en tiempo real
 │   ├── ControlPanel.tsx # R, f, A, φ, tiempo, seed, display, etiquetas
 │   ├── InjectionPanel.tsx # presets de objetos, ráfagas, lluvia, estrés
+│   ├── ObjectsPanel.tsx # intensidad del haz, protección, temperatura y estado de cada objeto
 │   ├── TelemetryPanel.tsx # paneles de gráficos
 │   ├── charts.tsx       # histograma, señal, espectro, matriz, barras
 │   └── ui.tsx           # primitivas (Panel colapsable, Slider, Toggle…)
 ├── presets/
-│   └── objects.ts       # tipos de objeto, mezcla del enjambre, presets de campo
+│   └── objects.ts       # tipos de objeto, materiales reales, mezcla del enjambre, presets de campo
 ├── App.tsx              # cableado: loop rAF, input, atajos
 ├── main.tsx
 └── styles.css

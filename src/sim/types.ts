@@ -7,6 +7,9 @@ export const PState = {
   COLLIDED: 4, // choque dentro del anillo (flash breve)
   FRAGMENT: 5, // producto de una colisión / decaimiento
   DEFLECTED: 6, // perdió el enfoque y escapa de la guía
+  TARGET: 7, // objeto macroscópico detenido en la línea del haz (blanco)
+  STEAM: 8, // vapor / humo que sale de un blanco (sólo visual)
+  SPARK: 9, // chispas de una lluvia de partículas secundarias (sólo visual)
 } as const;
 export type PStateId = (typeof PState)[keyof typeof PState];
 
@@ -18,7 +21,42 @@ export const STATE_LABELS = [
   'colisionado',
   'fragmentado',
   'deflectado',
+  'blanco',
+  'vapor',
+  'chispas',
 ] as const;
+
+/** Estado físico de un objeto macroscópico sometido al acelerador. */
+export const TStatus = {
+  OK: 0,
+  WARM: 1,
+  BOILING: 2,
+  BURST: 3,
+  CHARRED: 4,
+  MELTED: 5,
+  EXPLODED: 6,
+  DRY: 7,
+} as const;
+export const TSTATUS_LABELS = ['intacto', 'calentándose', 'hirviendo', 'reventó', 'carbonizado', 'fundido', 'explotó', 'seco/cocido'] as const;
+
+/** Resumen por tipo de objeto para el HUD. */
+export interface TargetKindSummary {
+  kind: number;
+  count: number;
+  /** Destruidos (reventados/explotados) desde el inicio. */
+  destroyed: number;
+  maxT: number;
+  meanT: number;
+  /** Estado más frecuente (TStatus). */
+  status: number;
+  stuck: number;
+  /** Energía depositada acumulada (J). */
+  energyJ: number;
+  /** Potencia depositada ahora (W). */
+  powerW: number;
+  /** Fracción de partículas que lo cruzan y quedan absorbidas. */
+  pInt: number;
+}
 
 /** Parámetros de campo controlados desde el HUD. */
 export interface FieldParams {
@@ -38,6 +76,12 @@ export interface Totals {
   impacts: number;
   lost: number;
   fragments: number;
+  /** Partículas del haz absorbidas por objetos. */
+  absorbed: number;
+  /** Disparos del sistema de protección (beam dump). */
+  dumps: number;
+  /** Objetos destruidos. */
+  destroyed: number;
 }
 
 /** Foto agregada (≈10 Hz) que consume el HUD. */
@@ -64,4 +108,10 @@ export interface Snapshot {
   aperture: number;
   instability: number;
   meanBeta: number;
+  targets: TargetKindSummary[];
+  /** Potencia total depositada en objetos (W). */
+  depositW: number;
+  /** Partículas absorbidas por segundo. */
+  absorbRate: number;
+  beamN: number;
 }
