@@ -155,7 +155,7 @@ const BUILDERS: Record<ModelKey, () => THREE.BufferGeometry[]> = {
     return [
       part(new THREE.IcosahedronGeometry(0.5, 2), (p) => {
         const v = p.clone().normalize();
-        return dirs.some((d) => d.dot(v) > 0.93) ? c(0x141414) : c(0xf4f4f0);
+        return dirs.some((d) => d.dot(v) > 0.93) ? c(0x141414) : c(0xbcbcb6);
       }),
     ];
   },

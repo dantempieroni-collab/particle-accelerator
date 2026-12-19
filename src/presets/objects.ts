@@ -38,6 +38,12 @@ export interface Material {
   melt?: number;
   /** Texto con el material, para el HUD. */
   label: string;
+  /** Radio equivalente en metros (fija cuánta carga eléctrica puede retener). */
+  rM: number;
+  /** Velocidad de impacto (m/s) a partir de la cual se rompe; sin valor = aguanta. */
+  crush?: number;
+  /** Qué pasa al romperse por un golpe. */
+  breakMode?: 'burst' | 'smash' | 'dent';
 }
 
 
@@ -106,49 +112,49 @@ export const OBJECT_KINDS: ObjectKind[] = [
   },
   ...everyday([
     ['apple', 'Manzanas', '🍎', [214, 48, 40], 'apple', 11, '150 g',
-      { type: 'fruit', massKg: 0.15, water: 0.85, ferro: 0, conductive: false, c: 3600, areal: 68, label: 'fruta · 85 % agua' },
+      { type: 'fruit', massKg: 0.15, water: 0.85, ferro: 0, conductive: false, c: 3600, areal: 68, label: 'fruta · 85 % agua', rM: 0.04, crush: 12, breakMode: 'burst' },
       'No tiene carga: el acelerador no la mueve ni la acelera. El haz la atraviesa (≈8 % interactúa), la calienta y, si hierve deprisa, revienta.'],
     ['building', 'Edificios', '🏢', [150, 168, 190], 'building', 36, '50 000 t',
-      { type: 'concrete', massKg: 5e7, water: 0.02, ferro: 0.05, conductive: true, c: 880, areal: 6000, melt: 1500, label: 'hormigón + acero' },
+      { type: 'concrete', massKg: 5e7, water: 0.02, ferro: 0.05, conductive: true, c: 880, areal: 6000, melt: 1500, label: 'hormigón + acero', rM: 20 },
       'Unas 7 longitudes de interacción: absorbe todo el haz, como un «beam dump». Es tan masivo que su temperatura casi no cambia.'],
     ['car', 'Coches', '🚗', [70, 170, 190], 'car', 24, '1 200 kg',
-      { type: 'metal', massKg: 1200, water: 0, ferro: 0.6, conductive: true, c: 500, areal: 270, melt: 1450, label: 'acero (ferromagnético)' },
+      { type: 'metal', massKg: 1200, water: 0, ferro: 0.6, conductive: true, c: 500, areal: 270, melt: 1450, label: 'acero (ferromagnético)', rM: 1.2, crush: 15, breakMode: 'dent' },
       'El acero es ferromagnético: los imanes lo arrastran hasta dejarlo pegado. Para fundirlo harían falta cientos de MJ.'],
     ['banana', 'Plátanos', '🍌', [246, 210, 70], 'banana', 14, '120 g',
-      { type: 'fruit', massKg: 0.12, water: 0.75, ferro: 0, conductive: false, c: 3350, areal: 32, label: 'fruta · 75 % agua' },
+      { type: 'fruit', massKg: 0.12, water: 0.75, ferro: 0, conductive: false, c: 3350, areal: 32, label: 'fruta · 75 % agua', rM: 0.05, crush: 15, breakMode: 'burst' },
       'Fino: el haz lo atraviesa casi entero (≈4 % interactúa). Se cuece y se seca.'],
     ['duck', 'Patos de goma', '🦆', [255, 214, 40], 'duck', 12, '30 g',
-      { type: 'rubber', massKg: 0.03, water: 0, ferro: 0, conductive: false, c: 2000, areal: 2, melt: 180, label: 'PVC hueco' },
+      { type: 'rubber', massKg: 0.03, water: 0, ferro: 0, conductive: false, c: 2000, areal: 2, melt: 180, label: 'PVC hueco', rM: 0.06 },
       'Es hueco: el haz casi no lo nota (≈0,2 %). Con calor suficiente se derrite hacia los 180 °C.'],
     ['piano', 'Pianos', '🎹', [40, 36, 34], 'piano', 26, '300 kg',
-      { type: 'organic', massKg: 300, water: 0.08, ferro: 0.3, conductive: true, c: 1500, areal: 380, label: 'madera + placa de hierro' },
+      { type: 'organic', massKg: 300, water: 0.08, ferro: 0.3, conductive: true, c: 1500, areal: 380, label: 'madera + placa de hierro', rM: 0.7, crush: 12, breakMode: 'smash' },
       'La placa de hierro hace que los imanes lo arrastren. El haz carboniza la madera muy despacio.'],
     ['cow', 'Vacas', '🐄', [236, 232, 222], 'cow', 26, '600 kg',
-      { type: 'organic', massKg: 600, water: 0.6, ferro: 0, conductive: false, c: 3500, areal: 600, label: 'tejido · 60 % agua' },
+      { type: 'organic', massKg: 600, water: 0.6, ferro: 0, conductive: false, c: 3500, areal: 600, label: 'tejido · 60 % agua', rM: 0.8 },
       'Absorbe cerca de la mitad del haz que la cruza, pero con 600 kg se calienta muy despacio.'],
     ['satellite', 'Satélites', '🛰️', [232, 190, 90], 'satellite', 24, '250 kg',
-      { type: 'metal', massKg: 250, water: 0, ferro: 0.03, conductive: true, c: 900, areal: 200, melt: 660, label: 'aluminio + electrónica' },
+      { type: 'metal', massKg: 250, water: 0, ferro: 0.03, conductive: true, c: 900, areal: 200, melt: 660, label: 'aluminio + electrónica', rM: 1.0, crush: 10, breakMode: 'smash' },
       'El aluminio no es ferromagnético, pero conduce: en la cavidad RF se inducen corrientes y saltan chispas. Se funde a 660 °C.'],
     ['asteroid', 'Asteroides', '☄️', [140, 122, 104], 'asteroid', 20, '10⁹ t',
-      { type: 'rock', massKg: 1e12, water: 0, ferro: 0.1, conductive: false, c: 800, areal: 25000, melt: 1200, label: 'roca y hierro' },
+      { type: 'rock', massKg: 1e12, water: 0, ferro: 0.1, conductive: false, c: 800, areal: 25000, melt: 1200, label: 'roca y hierro', rM: 460 },
       'Frena el haz por completo y ni se inmuta: no hay acelerador capaz de calentarlo.'],
     ['watermelon', 'Sandías', '🍉', [60, 150, 70], 'watermelon', 17, '5 kg',
-      { type: 'fruit', massKg: 5, water: 0.92, ferro: 0, conductive: false, c: 4000, areal: 240, label: 'fruta · 92 % agua' },
+      { type: 'fruit', massKg: 5, water: 0.92, ferro: 0, conductive: false, c: 4000, areal: 240, label: 'fruta · 92 % agua', rM: 0.11, crush: 8, breakMode: 'burst' },
       'Es 92 % agua: la cavidad RF la calienta como un microondas. Si hierve deprisa, revienta.'],
     ['ball', 'Balones', '⚽', [240, 240, 236], 'ball', 12, '430 g',
-      { type: 'rubber', massKg: 0.43, water: 0, ferro: 0, conductive: false, c: 1500, areal: 6, melt: 200, label: 'cuero/goma hueco' },
+      { type: 'rubber', massKg: 0.43, water: 0, ferro: 0, conductive: false, c: 1500, areal: 6, melt: 200, label: 'cuero/goma hueco', rM: 0.11 },
       'Es hueco: el haz lo atraviesa casi sin tocarlo.'],
     ['rocket', 'Cohetes', '🚀', [236, 236, 240], 'rocket', 28, '500 t',
-      { type: 'metal', massKg: 5e5, water: 0, ferro: 0.05, conductive: true, c: 900, areal: 300, melt: 660, label: 'aluminio' },
+      { type: 'metal', massKg: 5e5, water: 0, ferro: 0.05, conductive: true, c: 900, areal: 300, melt: 660, label: 'aluminio', rM: 5, crush: 20, breakMode: 'smash' },
       'Absorbe parte del haz, pero con 500 t no se calienta. Pesa demasiado para que el imán lo mueva.'],
     ['pizza', 'Pizzas', '🍕', [240, 176, 70], 'pizza', 14, '120 g',
-      { type: 'organic', massKg: 0.12, water: 0.45, ferro: 0, conductive: false, c: 2500, areal: 8, label: 'masa · 45 % agua' },
+      { type: 'organic', massKg: 0.12, water: 0.45, ferro: 0, conductive: false, c: 2500, areal: 8, label: 'masa · 45 % agua', rM: 0.12, crush: 25, breakMode: 'smash' },
       'Casi transparente al haz, pero en la cavidad RF se recalienta y luego se tuesta.'],
     ['phone', 'Teléfonos', '📱', [70, 120, 220], 'phone', 12, '180 g',
-      { type: 'battery', massKg: 0.18, water: 0, ferro: 0.05, conductive: true, c: 800, areal: 20, melt: 150, label: 'vidrio, metal, batería Li-ion' },
+      { type: 'battery', massKg: 0.18, water: 0, ferro: 0.05, conductive: true, c: 800, areal: 20, melt: 150, label: 'vidrio, metal, batería Li-ion', rM: 0.06, crush: 18, breakMode: 'smash' },
       'Los imanes lo atraen y la RF lo calienta. Hacia los 150 °C la batería de litio entra en fuga térmica y explota.'],
     ['tree', 'Árboles', '🌲', [60, 130, 70], 'tree', 30, '2 t',
-      { type: 'organic', massKg: 2000, water: 0.5, ferro: 0, conductive: false, c: 1700, areal: 280, label: 'madera · 50 % agua' },
+      { type: 'organic', massKg: 2000, water: 0.5, ferro: 0, conductive: false, c: 1700, areal: 280, label: 'madera · 50 % agua', rM: 2, crush: 35, breakMode: 'smash' },
       'En el vacío no hay oxígeno, así que no arde: con calor se seca y se carboniza.'],
   ]),
 ];

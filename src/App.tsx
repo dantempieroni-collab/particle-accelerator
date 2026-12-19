@@ -63,6 +63,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab | null>(null);
   const [beamLog, setBeamLog] = useState(14);
   const [protection, setProtection] = useState(false);
+  const [charger, setCharger] = useState(true);
   const isMobile = useIsMobile();
   const hotRef = useRef<HotState>({});
   hotRef.current = { params };
@@ -97,7 +98,8 @@ export default function App() {
     const e = engineRef.current!;
     e.beamN = Math.pow(10, beamLog);
     e.protection = protection;
-  }, [beamLog, protection]);
+    e.charger = charger;
+  }, [beamLog, protection, charger]);
 
   useEffect(() => {
     if (rendererRef.current) rendererRef.current.controls.autoRotate = autoRotate;
@@ -256,7 +258,7 @@ export default function App() {
   );
 
   const objectsPanel = (
-    <ObjectsPanel snap={snap} beamLog={beamLog} setBeamLog={setBeamLog} protection={protection} setProtection={setProtection} />
+    <ObjectsPanel snap={snap} beamLog={beamLog} setBeamLog={setBeamLog} protection={protection} setProtection={setProtection} charger={charger} setCharger={setCharger} />
   );
   const hasTargets = (snap?.targets.length ?? 0) > 0;
   const showObjects = preset === 'everyday' || !!kindByKey(preset)?.mat;

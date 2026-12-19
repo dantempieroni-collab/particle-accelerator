@@ -89,6 +89,8 @@ const GROUP_SIZE: number[] = [...OBJECT_KINDS.map((k) => k.size), 0.7, 0.9, 2.6,
 
 const SMOKE: [number, number, number] = [120, 96, 78];
 const MODEL_BASE = 0.85;
+/** Objetos redondos que ruedan al desplazarse. */
+const ROLLS: boolean[] = OBJECT_KINDS.map((k) => ['apple', 'watermelon', 'ball', 'asteroid'].includes(k.key));
 
 /** Color multiplicador de un blanco según temperatura y estado. */
 function targetColor(T: number, ts: number, out: THREE.Color) {
@@ -812,8 +814,16 @@ export class Renderer {
       if (n >= MODEL_CAP) continue;
       let sc = OBJECT_KINDS[k].modelSize ?? 12;
       if (st === PState.TARGET || st === PState.INJECT) {
-        // un objeto neutro no gira ni se acelera: queda apoyado, orientado al azar en yaw
-        this.euler.set(0, (i % 61) * 0.103, 0);
+        // orientado según el tubo (y según su marcha); lo redondo rueda
+        let yaw = (i % 61) * 0.103;
+        let roll = 0;
+        if (st === PState.TARGET) {
+          const g = engine.geom;
+          g.sample(engine.s[i]);
+          yaw = Math.atan2(-g.snx, -g.sny) + (engine.vx[i] < 0 ? Math.PI : 0) + ((i % 5) - 2) * 0.08;
+          if (ROLLS[k]) roll = -(engine.s[i] * g.length) / (sc * 0.5);
+        }
+        this.euler.set(0, yaw, roll, 'YXZ');
         this.quat.setFromEuler(this.euler);
         const ts = engine.tstatus[i];
         if (st === PState.TARGET && ts === TStatus.MELTED) this.scl.set(sc * 1.35, sc * 0.32, sc * 1.35);
@@ -824,7 +834,7 @@ export class Renderer {
         // giro propio de cada objeto, distinto por slot
         const a = Math.max(0, age[i]) + (i % 97) * 0.37;
         const spin = 0.6 + (i % 5) * 0.25;
-        this.euler.set(a * spin * 0.9 + i, a * spin * 1.3 + i * 0.5, a * spin * 0.6);
+        this.euler.set(a * spin * 0.9 + i, a * spin * 1.3 + i * 0.5, a * spin * 0.6, "XYZ");
         this.quat.setFromEuler(this.euler);
         if (st === PState.DEFLECTED) sc *= Math.min(1, life[i] * 0.9);
         else if (st === PState.COLLIDED) sc *= 1.25;

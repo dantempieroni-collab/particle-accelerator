@@ -66,8 +66,18 @@ const KGMS_PER_GEV = 5.344e-19;
 /** Velocidad de salida del vapor (m/s): su retroceso empuja al objeto. */
 const V_VAPOR = 450;
 /** Aceleración diamagnética máxima del agua en el gradiente de un cuadrupolo (m/s²). */
-const DIA_ACC = 10;
-const V_MAX = 40;
+const DIA_ACC = 2;
+const V_MAX = 150;
+const EPS0 = 8.854e-12;
+const E_CHARGE = 1.602e-19;
+/** Tensión del inyector electrostático (V): da el empujón inicial. */
+const V_INJ = 1.5e5;
+/** Tensión de pico de cada gap RF a amplitud 1 (V). */
+const V_GAP = 2.5e5;
+/** Campo máximo de los imanes superconductores (T). */
+const B_MAX = 8.3;
+/** Potencial máximo que aguanta un objeto en vacío antes de descargarse (V). */
+const V_LIMIT = 5e6;
 
 export class Engine {
   readonly capacity = CAPACITY;
@@ -125,6 +135,14 @@ export class Engine {
   private readonly steamAcc = new Float32Array(CAPACITY);
   /** Impulso recibido del haz en este paso (kg·m/s, a lo largo del haz). */
   private readonly pStep = new Float32Array(CAPACITY);
+  /** Carga eléctrica actual y máxima del objeto (C). */
+  readonly charge = new Float32Array(CAPACITY);
+  readonly qmax = new Float32Array(CAPACITY);
+  /** Golpe pendiente (velocidad de impacto, m/s) para procesar en el próximo paso. */
+  private readonly impact = new Float32Array(CAPACITY);
+  /** Cargador electrostático: mantiene los objetos cargados a su máximo. */
+  charger = true;
+  private readonly kindLastDestroy = new Uint8Array(OBJECT_KINDS.length);
   private readonly binHead = new Int32Array(TBINS);
   private readonly binNext = new Int32Array(CAPACITY);
   private targetCount = 0;
@@ -211,6 +229,7 @@ export class Engine {
     this.absorbBins.fill(0);
     this.kindEnergy.fill(0);
     this.kindDestroyed.fill(0);
+    this.kindLastDestroy.fill(0);
     this.lastDumpTime = -1;
     this.eventBins.fill(0);
     this.current.fill(0);
@@ -285,6 +304,13 @@ export class Engine {
         this.power[i] = 0;
         this.qStep[i] = 0;
         this.pStep[i] = 0;
+        this.impact[i] = 0;
+        // carga máxima: limitada por el campo en la superficie (emisión de
+        // campo / ruptura superficial) y por el potencial total en vacío
+        const cond = mat.conductive || mat.water > 0.3;
+        const V = Math.min((cond ? 1e9 : 2e8) * mat.rM, V_LIMIT);
+        this.qmax[i] = 4 * Math.PI * EPS0 * mat.rM * V;
+        this.charge[i] = 0;
         this.tstatus[i] = TStatus.OK;
         this.stuck[i] = 0;
         this.steamAcc[i] = 0;
@@ -440,6 +466,11 @@ export class Engine {
             state[i] = OBJECT_KINDS[this.kind[i]].mat ? PState.TARGET : PState.ACCEL;
             s[i] = this.injS[i] - Math.floor(this.injS[i]);
             this.vx[i] = 0;
+            if (state[i] === PState.TARGET && this.charger) {
+              // el inyector electrostático lo carga y le da su primer empujón: ½mv² = qV
+              this.charge[i] = this.qmax[i];
+              this.vx[i] = Math.min(V_MAX, Math.sqrt((2 * this.qmax[i] * V_INJ) / this.massKg[i]));
+            }
           }
           break;
         }
@@ -756,6 +787,8 @@ export class Engine {
       this.deposit(t, E * fdep * J_PER_GEV * N);
       // la partícula absorbida le entrega todo su momento (p ≈ E/c)
       this.pStep[t] += Math.sqrt(E * E + 2 * E * Math.max(this.m[i], 0)) * KGMS_PER_GEV * N;
+      // los protones absorbidos lo cargan positivamente
+      this.charge[t] = Math.min(this.qmax[t], this.charge[t] + N * E_CHARGE * Math.max(this.q[i], 0));
       this.spawnSparks(t, 2 + ((this.rng.next() * 3) | 0), L, 1);
       this.totals.absorbed++;
       this.absorbBins[this.eventBinIdx]++;
@@ -841,12 +874,16 @@ export class Engine {
   private destroyTarget(i: number, status: number) {
     this.tstatus[i] = status;
     const explode = status === TStatus.EXPLODED;
+    const smash = status === TStatus.SMASHED;
+    const mat = OBJECT_KINDS[this.kind[i]].mat!;
     this.fxBudget += 40;
-    this.spawnSteam(i, explode ? 10 : 18, explode);
-    this.spawnSparks(i, explode ? 26 : 0, this.geom.length, 0);
+    this.spawnSteam(i, explode ? 10 : smash ? 0 : 18, explode);
+    this.spawnSparks(i, explode ? 26 : smash && mat.conductive ? 10 : 0, this.geom.length, 0);
     this.E[i] = 0;
-    this.spawnFragments(i, 10, 18, explode ? 260 : 150, false);
-    this.blast(i, explode ? 5e4 : 300 * this.massKg[i]);
+    this.spawnFragments(i, 10, 18, explode ? 260 : smash ? 120 : 150, false);
+    // energía mecánica de la explosión (la mayor parte de la química se va en calor)
+    if (!smash) this.blast(i, explode ? 600 : 60 * Math.min(this.massKg[i], 5));
+    this.kindLastDestroy[this.kind[i]] = status;
     this.totals.destroyed++;
     this.kindDestroyed[this.kind[i]]++;
     this.addEvent();
@@ -856,6 +893,11 @@ export class Engine {
   private updateTarget(i: number, dt: number, L: number) {
     const kd = OBJECT_KINDS[this.kind[i]];
     const mat = kd.mat!;
+    if (this.impact[i] > 0) {
+      const vi = this.impact[i];
+      this.impact[i] = 0;
+      if (this.handleImpact(i, vi, mat, L)) return;
+    }
     const g = this.geom;
     const rng = this.rng;
     const m = this.massKg[i];
@@ -918,7 +960,9 @@ export class Engine {
       this.destroyTarget(i, TStatus.EXPLODED);
       return;
     }
-    if (st !== TStatus.CHARRED && st !== TStatus.MELTED) {
+    if (st === TStatus.DENTED) {
+      if (mat.melt !== undefined && mat.type !== 'battery' && T >= mat.melt) st = TStatus.MELTED;
+    } else if (st !== TStatus.CHARRED && st !== TStatus.MELTED) {
       if ((mat.type === 'fruit' || mat.type === 'organic') && T >= 300) st = TStatus.CHARRED;
       else if (mat.melt !== undefined && mat.type !== 'battery' && T >= mat.melt) st = TStatus.MELTED;
       else if (st === TStatus.BOILING && (this.water[i] <= 0.002 || T < 99)) st = mat.water > 0 && this.water[i] < mat.water * 0.5 ? TStatus.DRY : TStatus.WARM;
@@ -944,19 +988,27 @@ export class Engine {
   }
 
   /**
-   * Fuerzas reales sobre un objeto neutro dentro del acelerador:
-   *  · Imanes: lo ferromagnético (hierro, acero) es atraído con fuerza al
-   *    cuadrupolo más cercano y se queda pegado. Lo diamagnético (agua,
-   *    madera, plástico) es repelido del gradiente de campo — el mismo efecto
-   *    que hace levitar una rana a 16 T — y se desliza hasta la zona sin
-   *    campo entre dos imanes.
-   *  · Haz: cada partícula absorbida le cede su momento (≈ E/c). Sólo se nota
-   *    con intensidades altas.
-   *  · Retroceso del vapor: lo que hierve o se desgasifica expulsa gas a
-   *    ≈ 450 m/s; la cara que mira al haz hierve más, así que lo empuja
-   *    hacia delante, como un pequeño cohete.
-   *  · Explosiones: la onda y los fragmentos empujan a los vecinos.
-   *  · Choques entre objetos (con su masa) y rozamiento con el soporte (μ ≈ 0,25).
+   * Cómo actúa el acelerador sobre un objeto macroscópico.
+   *
+   * Carga: el inyector electrostático (o los protones del haz que absorbe)
+   * lo carga hasta el máximo que aguanta su superficie en vacío:
+   * Q = 4πε₀·r·V, con V limitado por el campo superficial (≈ 1 GV/m en
+   * conductores, 0,2 GV/m en aislantes) y por ≈ 5 MV en total. La relación
+   * carga/masa cae como 1/(ρ·r²): un pato de goma tiene ≈ 10⁻³ C/kg, una
+   * manzana ≈ 10⁻⁴, un coche ≈ 10⁻⁷ y un edificio ≈ 10⁻¹⁰.
+   *
+   * Aceleración: cada gap RF que cruza le da ΔE = q·V_gap·A (sincronizado,
+   * como en un acelerador de polvo). Lo ligero sale disparado; lo pesado
+   * apenas se mueve.
+   *
+   * Curvatura: para seguir el anillo necesita B = m·v/(q·R). Los imanes dan
+   * como mucho 8,3 T, así que casi ningún objeto se puede curvar: se va
+   * hacia la pared exterior por inercia, rebota, se descarga en parte al
+   * tocarla y, si el golpe es fuerte, se rompe según su material.
+   *
+   * Además: imanes (el hierro es atraído y se pega; el agua y la madera son
+   * diamagnéticas y se repelen), impulso del haz, retroceso del vapor,
+   * explosiones vecinas, choques entre objetos y rozamiento.
    */
   private moveTarget(i: number, dt: number, L: number, mat: Material, st: number, Qbeam: number, Qin: number, dmBoil: number) {
     const kd = OBJECT_KINDS[this.kind[i]];
@@ -966,9 +1018,17 @@ export class Engine {
     const pBeam = this.pStep[i];
     this.pStep[i] = 0;
     const size = kd.modelSize ?? 12;
-    if (st === TStatus.MELTED) {
-      // un charco fundido se pega al fondo del tubo
-      this.vx[i] *= Math.exp(-dt * 6);
+    const W = WORLD_PER_METER;
+
+    // cargador electrostático
+    if (this.charger) this.charge[i] += (this.qmax[i] - this.charge[i]) * Math.min(1, dt / 0.7);
+    const q = this.charge[i];
+
+    if (st === TStatus.MELTED) this.vx[i] *= Math.exp(-dt * 6);
+    if (m > 1e5) {
+      // un edificio o un asteroide no cabe: queda atascado en el tubo
+      this.vx[i] = 0;
+      return;
     }
     if (this.stuck[i]) {
       // pegado al imán: sólo lo despega un golpe muy fuerte
@@ -979,43 +1039,42 @@ export class Engine {
       }
     }
     let v = this.vx[i];
-    const W = WORLD_PER_METER;
 
-    // imán más cercano
+    // --- imanes (fuerzas sobre el material)
     const sq = Math.round((s - 1 / 24) * 12) / 12 + 1 / 24;
     if (mat.ferro >= 0.1 && m < 20000) {
       let d = sq + (((i % 7) - 3) * size * 0.55) / L - s;
       d -= Math.round(d);
       const dist = d * L; // mundo
-      if (Math.abs(dist) < 1.5 && Math.abs(v) < 20) {
+      if (Math.abs(dist) < 2 && Math.abs(v) < 40) {
+        // se estrella contra el imán (como un objeto metálico junto a una resonancia)
+        if (Math.abs(v) > 3) this.impact[i] = Math.max(this.impact[i], Math.abs(v));
         this.stuck[i] = 1;
         this.s[i] = s + d - Math.floor(s + d);
         this.vx[i] = 0;
         return;
       }
-      const acc = (25 + 360 * mat.ferro) / (1 + m / 3000); // m/s²
+      const acc = (5 + 80 * mat.ferro) / (1 + m / 3000); // m/s²
       v += Math.sign(dist) * acc * dt;
-      if (Math.abs(v * W * dt) > Math.abs(dist)) v = dist / (W * dt);
     } else {
-      // diamagnetismo: empuje hacia fuera del campo, ∝ −∇B²
       const chi =
         mat.type === 'fruit' || mat.type === 'organic'
           ? mat.water + (1 - mat.water) * 0.7
           : mat.type === 'rubber'
             ? 0.9
             : mat.type === 'rock' || mat.type === 'concrete'
-              ? 0.25
+              ? 0
               : mat.type === 'metal'
-                ? -0.15 // aluminio: paramagnético débil, atraído
+                ? -0.15
                 : 0.3;
       let d = s - sq;
       d -= Math.round(d);
       const u = (d * L) / (g.aperture * 2.5);
-      const f = u * Math.exp(0.5 - u * u) * Math.SQRT2; // máx. 1 en el borde del imán
+      const f = u * Math.exp(0.5 - u * u) * Math.SQRT2;
       v += DIA_ACC * chi * f * dt;
     }
 
-    // impulso del haz y retroceso del vapor
+    // --- impulso del haz y retroceso del vapor
     v += pBeam / m;
     if (dmBoil > 0) {
       const beamFrac = Qin > 0 ? Qbeam / Qin : 0;
@@ -1023,19 +1082,101 @@ export class Engine {
       v += ((dmBoil * V_VAPOR) / m) * (beamFrac + (1 - beamFrac) * 0.3 * side);
     }
 
-    // rozamiento con el soporte (μ ≈ 0,25)
-    const fr = 2.5 * dt;
+    // --- campo eléctrico de los gaps RF (sólo si tiene carga)
+    const dir = v >= 0 ? 1 : -1;
+    const ns0 = s + (v * W * dt) / L;
+    if (q > 0 && g.A > 0.01) {
+      const dE = q * V_GAP * g.A;
+      for (let k = 0; k < GAPS; k++) {
+        const gp = this.gapCache[k];
+        let d0 = gp - s;
+        d0 -= Math.round(d0);
+        let d1 = gp - ns0;
+        d1 -= Math.round(d1);
+        const halfGap = (g.aperture * 0.6) / L;
+        if (Math.abs(v) > 0.4 && d0 * d1 < 0 && Math.abs(d0) < 0.05) {
+          // cruzó el gap: ½mv² += q·V
+          v = dir * Math.min(V_MAX, Math.sqrt(v * v + (2 * dE) / m));
+          if (dE / m > 20) this.spawnSparks(i, 1, L, 0);
+        } else if (Math.abs(v) <= 0.4 && Math.abs(d0) < halfGap) {
+          // quieto dentro del gap: el campo lo empuja hacia delante
+          v += (dE / (m * 2)) * dt;
+        }
+      }
+    }
+
+    // --- curvatura: ¿pueden los imanes mantenerlo en la órbita?
+    const Rm = g.R / W;
+    const ac = (v * v) / Rm; // aceleración centrípeta necesaria
+    let bend = 0;
+    if (q > 0 && v !== 0) bend = Math.min(1, (B_MAX * q * Rm) / (m * Math.abs(v)));
+    const aOut = ac * (1 - bend); // lo que los imanes no consiguen curvar
+    let ov = this.offV[i];
+    ov += aOut * W * dt;
+    if (bend > 0.99) ov += (-4 * this.off[i] - 2 * ov) * dt; // los cuadrupolos lo enfocan
+    let off = this.off[i] + ov * dt;
+    const lim = Math.max(0, g.aperture - size * 0.35);
+    let contact = false;
+    if (Math.abs(off) >= lim) {
+      off = Math.sign(off) * lim;
+      const vPerp = Math.abs(ov) / W;
+      const e = mat.type === 'rubber' ? 0.8 : 0.3;
+      if (vPerp > 1.5) {
+        // golpe contra la pared del tubo: rebota y se descarga en parte
+        this.impact[i] = Math.max(this.impact[i], vPerp);
+        ov = -e * ov;
+        // rozamiento durante el golpe: frena la marcha (μ ≈ 0,3)
+        const dv = 0.3 * (1 + e) * vPerp;
+        v = Math.abs(v) <= dv ? 0 : v - Math.sign(v) * dv;
+        this.charge[i] *= 0.6;
+        if (mat.conductive && vPerp > 5) this.spawnSparks(i, 3, L, 0);
+      } else {
+        ov = 0;
+        contact = true;
+      }
+    }
+    this.off[i] = off;
+    this.offV[i] = ov;
+
+    // --- rozamiento: soporte (μ≈0,03) y pared cuando la roza (μ≈0,15)
+    let fr = 0.3 * dt;
+    if (contact) {
+      fr += 0.15 * aOut * dt;
+      this.charge[i] *= Math.exp(-dt * 0.3); // tocar la pared lo descarga
+    }
     v = Math.abs(v) <= fr ? 0 : v - Math.sign(v) * fr;
     v = Math.max(-V_MAX, Math.min(V_MAX, v));
 
-    // choques con otros objetos a lo largo del tubo
     if (v !== 0) v = this.collideTargets(i, v, s, L, size, m);
-
     this.vx[i] = v;
     if (v !== 0) {
       const ns = s + (v * W * dt) / L;
       this.s[i] = ns - Math.floor(ns);
     }
+  }
+
+  /** Efecto de un golpe (contra la pared u otro objeto). Devuelve true si lo destruyó. */
+  private handleImpact(i: number, vImp: number, mat: Material, L: number): boolean {
+    const m = this.massKg[i];
+    // parte de la energía del golpe se vuelve calor
+    this.temp[i] += (0.25 * m * vImp * vImp) / (m * mat.c);
+    if (mat.type === 'battery' && vImp > 35) {
+      this.destroyTarget(i, TStatus.EXPLODED);
+      return true;
+    }
+    if (mat.crush !== undefined && vImp >= mat.crush) {
+      if (mat.breakMode === 'burst') {
+        this.destroyTarget(i, TStatus.BURST);
+        return true;
+      }
+      if (mat.breakMode === 'smash' || (mat.breakMode === 'dent' && vImp >= mat.crush * 3)) {
+        this.destroyTarget(i, TStatus.SMASHED);
+        return true;
+      }
+      if (mat.breakMode === 'dent' && this.tstatus[i] !== TStatus.MELTED) this.tstatus[i] = TStatus.DENTED;
+    }
+    if (vImp > 4) this.spawnSparks(i, mat.conductive ? 4 : 1, L, 0);
+    return false;
   }
 
   /** Choque 1D (inelástico, e = 0,3) contra el primer objeto que tenga delante. */
@@ -1052,11 +1193,16 @@ export class Engine {
           d -= Math.round(d);
           const gap = d * L * dir;
           const reach = (size + (OBJECT_KINDS[this.kind[j]].modelSize ?? 12)) * 0.42;
-          if (gap > 0 && gap < reach) {
+          if (gap > 0 && gap < reach && Math.abs(this.off[j] - this.off[i]) < reach) {
             const vj = this.vx[j];
             if ((v - vj) * dir > 0) {
               const mj = this.stuck[j] ? 1e9 : this.massKg[j];
               const e = 0.3;
+              const rel = Math.abs(v - vj);
+              if (rel > 2) {
+                this.impact[i] = Math.max(this.impact[i], rel);
+                this.impact[j] = Math.max(this.impact[j], rel);
+              }
               const vcm = (m * v + mj * vj) / (m + mj);
               const nv = vcm - e * (v - vcm);
               if (!this.stuck[j]) this.vx[j] = vcm - e * (vj - vcm);
@@ -1084,8 +1230,8 @@ export class Engine {
       const dist = Math.abs(d * L);
       if (dist > R) continue;
       const sz = OBJECT_KINDS[this.kind[j]].modelSize ?? 12;
-      const frac = Math.min(0.5, (sz * sz) / (8 * Math.max(dist, sz * 0.5) ** 2));
-      const dv = (J0 * frac) / this.massKg[j];
+      const frac = Math.min(0.06, (sz * sz) / (16 * Math.max(dist, sz * 0.5) ** 2));
+      const dv = Math.min(25, (J0 * frac) / this.massKg[j]);
       this.vx[j] = Math.max(-V_MAX, Math.min(V_MAX, this.vx[j] + Math.sign(d || 1) * dv));
       if (dv > 15) this.stuck[j] = 0;
     }
@@ -1113,7 +1259,10 @@ export class Engine {
     const maxT = new Float32Array(nk);
     const stuck = new Int32Array(nk);
     const pw = new Float64Array(nk);
-    const stc = new Int32Array(nk * 8);
+    const stc = new Int32Array(nk * 10);
+    const maxV = new Float32Array(nk);
+    const qm = new Float64Array(nk);
+    const chf = new Float64Array(nk);
     let depositW = 0;
     let moving = 0;
     for (let i = 0; i < CAPACITY; i++) {
@@ -1126,7 +1275,11 @@ export class Engine {
       stuck[k] += this.stuck[i];
       pw[k] += this.power[i];
       depositW += this.power[i];
-      stc[k * 8 + this.tstatus[i]]++;
+      stc[k * 10 + this.tstatus[i]]++;
+      const av = Math.abs(this.vx[i]);
+      if (av > maxV[k]) maxV[k] = av;
+      qm[k] += this.qmax[i] / this.massKg[i];
+      chf[k] += this.qmax[i] > 0 ? this.charge[i] / this.qmax[i] : 0;
     }
     const targets: TargetKindSummary[] = [];
     for (let k = 0; k < nk; k++) {
@@ -1135,13 +1288,13 @@ export class Engine {
       let status = 0;
       let best = -1;
       // el estado "más grave" presente gana si afecta a ≥ 1 ejemplar
-      for (const sId of [TStatus.MELTED, TStatus.CHARRED, TStatus.BOILING, TStatus.DRY, TStatus.WARM, TStatus.OK]) {
-        if (stc[k * 8 + sId] > 0 && best < 0) {
+      for (const sId of [TStatus.MELTED, TStatus.CHARRED, TStatus.DENTED, TStatus.BOILING, TStatus.DRY, TStatus.WARM, TStatus.OK]) {
+        if (stc[k * 10 + sId] > 0 && best < 0) {
           status = sId;
           best = sId;
         }
       }
-      if (cnt[k] === 0) status = mat.type === 'battery' ? TStatus.EXPLODED : TStatus.BURST;
+      if (cnt[k] === 0) status = this.kindLastDestroy[k] || TStatus.BURST;
       targets.push({
         kind: k,
         count: cnt[k],
@@ -1153,6 +1306,9 @@ export class Engine {
         energyJ: this.kindEnergy[k],
         powerW: pw[k],
         pInt: 1 - Math.exp(-mat.areal / LAMBDA_I),
+        maxV: maxV[k],
+        qm: cnt[k] ? qm[k] / cnt[k] : 0,
+        chargeFrac: cnt[k] ? chf[k] / cnt[k] : 0,
       });
     }
     let abs = 0;

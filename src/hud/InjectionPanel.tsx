@@ -37,7 +37,8 @@ export function InjectionPanel(p: Props) {
               <div className="kv-grid">
                 <span>masa real</span><b>{kd.realMass}</b>
                 <span>material</span><b>{kd.mat.label}</b>
-                <span>carga</span><b>0 (neutro)</b>
+                <span>carga máx.</span><b>{qmaxOf(kd.mat).toExponential(1)} C</b>
+                <span>carga/masa</span><b>{(qmaxOf(kd.mat) / kd.mat.massKg).toExponential(1)} C/kg</b>
                 <span>espesor para el haz</span><b>{(kd.mat.areal / 10).toFixed(kd.mat.areal < 100 ? 1 : 0)} g/cm²</b>
                 <span>frena al haz</span><b>{((1 - Math.exp(-kd.mat.areal / 830)) * 100).toFixed(1)} %</b>
                 <span>calor específico</span><b>{kd.mat.c} J/kg·K</b>
@@ -91,6 +92,12 @@ export function InjectionPanel(p: Props) {
       </Section>
     </Panel>
   );
+}
+
+/** Carga máxima en vacío: Q = 4πε₀·r·V, V limitado por el campo superficial y ≈ 5 MV. */
+function qmaxOf(m: { rM: number; conductive: boolean; water: number }) {
+  const V = Math.min((m.conductive || m.water > 0.3 ? 1e9 : 2e8) * m.rM, 5e6);
+  return 4 * Math.PI * 8.854e-12 * m.rM * V;
 }
 
 const fmtE = (e: number) => (e < 1 ? e.toFixed(2) : e.toFixed(1));

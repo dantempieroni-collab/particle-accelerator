@@ -36,8 +36,10 @@ export const TStatus = {
   MELTED: 5,
   EXPLODED: 6,
   DRY: 7,
+  SMASHED: 8,
+  DENTED: 9,
 } as const;
-export const TSTATUS_LABELS = ['intacto', 'calentándose', 'hirviendo', 'reventó', 'carbonizado', 'fundido', 'explotó', 'seco/cocido'] as const;
+export const TSTATUS_LABELS = ['intacto', 'calentándose', 'hirviendo', 'reventó', 'carbonizado', 'fundido', 'explotó', 'seco/cocido', 'hecho pedazos', 'abollado'] as const;
 
 /** Resumen por tipo de objeto para el HUD. */
 export interface TargetKindSummary {
@@ -56,6 +58,12 @@ export interface TargetKindSummary {
   powerW: number;
   /** Fracción de partículas que lo cruzan y quedan absorbidas. */
   pInt: number;
+  /** Velocidad máxima actual (m/s). */
+  maxV: number;
+  /** Relación carga/masa máxima (C/kg). */
+  qm: number;
+  /** Carga media actual respecto del máximo (0–1). */
+  chargeFrac: number;
 }
 
 /** Parámetros de campo controlados desde el HUD. */

@@ -8,6 +8,8 @@ interface Props {
   setBeamLog: (v: number) => void;
   protection: boolean;
   setProtection: (v: boolean) => void;
+  charger: boolean;
+  setCharger: (v: boolean) => void;
 }
 
 const J_PER_GEV = 1.602e-10;
@@ -42,6 +44,16 @@ export function ObjectsPanel(p: Props) {
   const targets = s?.targets ?? [];
   return (
     <Panel title="INTERACCIÓN CON OBJETOS" tag="F4" className="right">
+      <Section label="Carga de los objetos">
+        <Toggle label={p.charger ? 'cargador electrostático ON' : 'cargador electrostático OFF'} checked={p.charger}
+          onChange={p.setCharger} hint="Carga cada objeto al máximo que aguanta su superficie en vacío" />
+        <div className="hint">
+          {p.charger
+            ? 'Cargados, las cavidades RF los aceleran (½mv² = qV en cada gap) y los imanes intentan curvarlos. Lo ligero sale disparado y choca contra la pared; lo pesado apenas se mueve.'
+            : 'Sin cargador los objetos son neutros: el acelerador sólo actúa sobre ellos si el haz los golpea y los carga.'}
+        </div>
+      </Section>
+
       <Section label="Haz" right={<span className="dim">energía almacenada {si(stored, 'J')}</span>}>
         <Slider label="Intensidad · log₁₀ N" value={p.beamLog} min={10} max={16} step={0.1} digits={1} onChange={p.setBeamLog} />
         <div className="hint">
@@ -66,33 +78,32 @@ export function ObjectsPanel(p: Props) {
       <Section label="Objetos en el tubo" right={<span className="dim">{targets.reduce((a, t) => a + t.count, 0)} blancos</span>}>
         {targets.length === 0 ? (
           <div className="hint">
-            Inyecta objetos cotidianos. No tienen carga, así que el acelerador no los hace orbitar: es el haz el que choca contra
-            ellos. Los mueven fuerzas reales: los imanes (atraen el hierro y repelen el agua), el empuje del haz, el chorro de vapor
-            cuando hierven y las explosiones de sus vecinos.
+            Inyecta objetos cotidianos. El acelerador actúa sobre ellos según su carga, masa y material, y el haz los golpea y
+            los calienta.
           </div>
         ) : (
           <div className="obj-table">
             <div className="obj-row head">
               <span />
               <span>n</span>
+              <span>v máx</span>
               <span>T máx</span>
               <span>estado</span>
-              <span>potencia</span>
               <span title="probabilidad de que una partícula que lo cruza quede absorbida">frena</span>
             </div>
             {targets.map((t) => {
               const kd = OBJECT_KINDS[t.kind];
               const hot = t.maxT > 100 || t.status === TStatus.MELTED || t.status === TStatus.CHARRED || t.count === 0;
               return (
-                <div className="obj-row" key={t.kind} title={`${kd.name} · ${kd.mat?.label} · energía recibida ${si(t.energyJ, 'J')}`}>
+                <div className="obj-row" key={t.kind} title={`${kd.name} · ${kd.mat?.label} · q/m ${t.qm.toExponential(1)} C/kg · potencia ${si(t.powerW, 'W')} · energía recibida ${si(t.energyJ, 'J')}`}>
                   <span className="emoji">{kd.short}</span>
                   <span>{t.count}{t.destroyed ? <em className="warn"> −{t.destroyed}</em> : null}</span>
+                  <span className={t.maxV > 10 ? 'warn' : ''}>{t.count ? `${t.maxV.toFixed(t.maxV < 10 ? 1 : 0)}` : '—'}</span>
                   <span className={hot ? 'warn' : ''}>{t.count ? `${fmtT(t.maxT)}°` : '—'}</span>
                   <span className={hot ? 'warn' : ''}>
                     {TSTATUS_LABELS[t.status]}
                     {t.stuck ? ' 🧲' : ''}
                   </span>
-                  <span>{t.count ? si(t.powerW, 'W') : '—'}</span>
                   <span>{(t.pInt * 100).toFixed(t.pInt < 0.1 ? 1 : 0)}%</span>
                 </div>
               );
